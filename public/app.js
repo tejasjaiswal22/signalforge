@@ -1,5 +1,10 @@
 'use strict';
 // SignalForge UI. Plain DOM, no build step. All data goes through textContent, never innerHTML.
+// The first-admin setup link carries its secret in the fragment, never the
+// server URL. Remove it from the address bar before making any requests.
+const setupParams = new URLSearchParams(location.hash.slice(1));
+let privateSetupToken = setupParams.get('admin-setup');
+if (setupParams.has('admin-setup')) history.replaceState(null, '', location.pathname + location.search);
 const S = { user: null, status: null, seqs: [], mailboxes: [], q: '', stage: '' };
 
 function h(tag, props, ...kids) {
@@ -51,21 +56,38 @@ async function boot() {
 }
 async function authScreen() {
   const { needsSetup,setupTokenRequired } = await api('GET', '/api/bootstrap');
-  const email = h('input', { type: 'email', placeholder: 'you@company.com', autocomplete: 'username' });
-  const pw = h('input', { type: 'password', placeholder: needsSetup ? 'At least 8 characters' : 'Password', autocomplete: needsSetup ? 'new-password' : 'current-password' });
-  const name = h('input', { placeholder: 'Your name (used as sender name)' });
-  const setup = h('input', { type:'password', placeholder:'SETUP_TOKEN from your hosting settings', autocomplete:'off' });
-  const go = async (b) => { await run(b, async () => {
-    await api('POST', needsSetup ? '/api/auth/register' : '/api/auth/login',
-      { email:email.value, password:pw.value, name:name.value, ...(setupTokenRequired ? {setupToken:setup.value} : {}) });
-    boot();
-  }); };
-  const btn = h('button', { class: 'btn pri', style: 'width:100%', onclick: (e) => go(e.target) }, needsSetup ? 'Create admin account' : 'Sign in');
-  pw.addEventListener('keydown', (e) => e.key === 'Enter' && go(btn));
-  put($('#app'), h('div', { class: 'login' }, h('div', { class: 'brand', style: 'padding-left:0' }, h('i', null, svgLogo()), 'SignalForge'),
-    h('h1', null, needsSetup ? 'Set up your workspace' : 'Welcome back'),
-    h('p', { class: 'sub' }, needsSetup ? 'The first account becomes the admin. Add teammates later in Settings.' : 'Sign in to your outbound workspace.'),
-    h('div', { class: 'card' }, needsSetup && field('Name', name), field('Email', email), field('Password', pw), setupTokenRequired && field('Setup token', setup), btn)));
+  const labelField = (label, input) => h('div', { class: 'f' }, h('label', { for:input.id }, label), input);
+  const title = needsSetup ? 'Set up your workspace' : 'Welcome back';
+  const brand = h('div', { class:'brand', style:'padding-left:0' }, h('i',null,svgLogo()), 'SignalForge');
+  const frame = (...body) => put($('#app'), h('div', { class:'login' }, brand, h('h1',null,title), ...body));
+  if (needsSetup && setupTokenRequired && !privateSetupToken) {
+    frame(h('p',{ class:'sub' },'This workspace hasn’t been set up yet.'),
+      h('div',{ class:'card' }, 'Open your private admin setup link to create the first account.'));
+    return;
+  }
+  if (!needsSetup) privateSetupToken = null;
+  const email = h('input', { id:'auth-email', type:'email', required:true, placeholder:'you@company.com', autocomplete:'username' });
+  const pw = h('input', { id:'auth-password', type:'password', required:true, minlength:needsSetup ? 8 : undefined,
+    placeholder:needsSetup ? 'At least 8 characters' : 'Password', autocomplete:needsSetup ? 'new-password' : 'current-password' });
+  const name = h('input', { id:'auth-name', autocomplete:'name', placeholder:'Your name' });
+  const btn = h('button', { class:'btn pri', style:'width:100%', type:'submit' }, needsSetup ? 'Create admin account' : 'Sign in');
+  const message = h('p', { role:'alert', hidden:true });
+  const submit = async (e) => {
+    e.preventDefault();
+    if (btn.disabled) return;
+    btn.disabled = true; message.hidden = true;
+    try {
+      await api('POST', needsSetup ? '/api/auth/register' : '/api/auth/login',
+        { email:email.value, password:pw.value, name:name.value, ...(setupTokenRequired ? {setupToken:privateSetupToken} : {}) });
+      privateSetupToken = null;
+      await boot();
+    } catch (err) {
+      message.textContent = err.message === 'Invalid setup token' ? 'This setup link is no longer valid. Ask for a fresh link.' : err.message;
+      message.hidden = false;
+    } finally { btn.disabled = false; }
+  };
+  frame(h('p', { class:'sub' }, needsSetup ? 'You’ll be the workspace admin. Add teammates later in Settings.' : 'Sign in to your outbound workspace.'),
+    h('form', { class:'card', onsubmit:submit }, needsSetup && labelField('Name',name), labelField('Email',email), labelField('Password',pw), btn, message));
 }
 
 function shell() {
