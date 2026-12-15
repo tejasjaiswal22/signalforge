@@ -50,7 +50,22 @@ async function boot() {
   shell(); route();
 }
 async function authScreen() {
-  const { needsSetup,setupTokenRequired } = await api('GET', '/api/bootstrap');
+  const { needsSetup,setupTokenRequired,authMode,googleReady } = await api('GET', '/api/bootstrap');
+  if (authMode === 'google') {
+    const issue = new URLSearchParams(location.hash.slice(1)).get('signin');
+    const copy = { 'not-ready':'Google sign-in is not ready. Contact your workspace admin.',
+      'not-approved':'This Google account doesn’t have access. Try the account your admin approved.',
+      retry:'Google sign-in didn’t finish. Try again.' };
+    if (issue) history.replaceState(null,'',location.pathname+location.search);
+    put($('#app'), h('div', { class:'login' },
+      h('div', { class:'brand', style:'padding-left:0' }, h('i',null,svgLogo()), 'SignalForge'),
+      h('h1',null,'Sign in to SignalForge'),
+      h('p',{ class:'sub' },'Use the Google account your workspace admin approved.'),
+      h('div',{ class:'card' },
+        (!googleReady || Object.hasOwn(copy,issue)) && h('p',{role:'alert'},!googleReady ? copy['not-ready'] : copy[issue]),
+        googleReady && h('a',{ class:'btn pri', style:'width:100%;justify-content:center', href:'/auth/team-google/start' },'Continue with Google'))));
+    return;
+  }
   const email = h('input', { type: 'email', placeholder: 'you@company.com', autocomplete: 'username' });
   const pw = h('input', { type: 'password', placeholder: needsSetup ? 'At least 8 characters' : 'Password', autocomplete: needsSetup ? 'new-password' : 'current-password' });
   const name = h('input', { placeholder: 'Your name (used as sender name)' });
@@ -496,10 +511,12 @@ async function settings(m, qs) {
     h('button', { class: 'btn', onclick: (b) => run(b.target, async () => { const r = await api('POST', '/api/keys', { label: 'mcp' }); keyOut.replaceChildren(h('div', { class: 'notice ok' }, 'Copy this key now, it is shown once.'), h('pre', { class: 'code' }, r.key), h('div', { class: 'muted small' }, 'Claude Code:'), h('pre', { class: 'code' }, `claude mcp add --transport http signalforge ${location.origin}/mcp --header "Authorization: Bearer ${r.key}"`)); }) }, 'Create API key'), keyOut));
 
   if (admin) {
-    const users = await api('GET', '/api/users'); const u = {};
+    const [users, auth] = await Promise.all([api('GET', '/api/users'), api('GET', '/api/bootstrap')]); const u = {};
+    const googleTeam = auth.authMode === 'google';
     put(m, h('div', { class: 'card' }, h('h2', null, 'Team'), users.map((x) => h('div', { class: 'row small', style: 'margin-bottom:4px' }, h('b', null, x.name || x.email), x.email, pill(x.role))),
-      h('h3', null, 'Add teammate'), h('div', { class: 'two' }, field('Email', (u.email = h('input', { type: 'email' }))), field('Name', (u.name = h('input')))),
-      h('div', { class: 'two' }, field('Temporary password (8+ chars)', (u.password = h('input', { type: 'text' }))), field('Role', (u.role = h('select', null, h('option', { value: 'rep' }, 'rep (own leads and mailboxes)'), h('option', { value: 'admin' }, 'admin'))))),
+      h('h3', null, 'Add teammate'), h('div', { class: 'two' }, field('Email', (u.email = h('input', { type: 'email' }))), !googleTeam && field('Name', (u.name = h('input')))),
+      h('div', { class: 'two' }, !googleTeam && field('Temporary password (8+ chars)', (u.password = h('input', { type: 'text' }))), field('Role', (u.role = h('select', null, h('option', { value: 'rep' }, 'rep (own leads and mailboxes)'), h('option', { value: 'admin' }, 'admin'))))),
+      googleTeam && h('p',{ class:'muted small' },'Add their Google email, then share the workspace link. They sign in with Google.'),
       h('button', { class: 'btn', onclick: (b) => run(b.target, async () => { await api('POST', '/api/users', Object.fromEntries(Object.entries(u).map(([k, v]) => [k, v.value]))); route(); }, 'Teammate added') }, 'Add teammate')));
   }
 }

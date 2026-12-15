@@ -73,6 +73,13 @@ export function openDb(file) {
       db.exec(CRM_BACKFILL);
       db.exec('INSERT INTO sf_schema_migrations(version) VALUES (1)');
     });
+    if (!db.prepare('SELECT 1 FROM sf_schema_migrations WHERE version=3').get()) tx(() => {
+      if (db.prepare('SELECT 1 FROM sf_schema_migrations WHERE version=3').get()) return;
+      db.exec(`CREATE TABLE IF NOT EXISTS team_google_identities(
+        subject TEXT PRIMARY KEY, user_id INTEGER UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE
+      );`);
+      db.exec('INSERT INTO sf_schema_migrations(version) VALUES (3)');
+    });
     return db;
   } catch (err) {
     try { db.close(); } catch {}
