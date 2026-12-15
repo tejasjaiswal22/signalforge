@@ -8,6 +8,7 @@ import { openDb, get, all, run, now, tx, getSetting, setSetting, DEFAULT_SETTING
 import { hashPassword, checkPassword, sha256, token, signState, readState } from './crypto.js';
 import * as S from './service.js';
 import * as crm from './crm.js';
+import * as teamGoogle from './google-team-auth.js';
 import { providers, saveMailbox } from './mail/index.js';
 import * as sequences from './sequences.js';
 import { handleMcp } from './mcp.js';
@@ -74,12 +75,35 @@ function startSession(res, userId) {
 on('GET', '/healthz', async () => ({ ok: get('SELECT 1 AS ok')?.ok === 1 }), { public: true });
 on('GET', '/api/bootstrap', async () => {
   const c=cfg();
+  if (c.teamGoogle.enabled) return { authMode:'google', googleReady:teamGoogle.ready(c) };
   const needsSetup=!get('SELECT 1 x FROM users');
   if (needsSetup && c.vercel && (!c.setupToken || c.setupToken.length < 24))
     throw fail(503, 'First-time setup requires SETUP_TOKEN in Vercel Project Settings (24 characters or more).');
   return { needsSetup, setupTokenRequired: needsSetup && !!c.setupToken };
 }, { public: true });
+on('GET', '/auth/team-google/start', (ctx) => {
+  const c = cfg();
+  if (!c.teamGoogle.enabled) throw fail(404, 'Not found');
+  try {
+    const g = teamGoogle.start(c);
+    return { status:302, headers:{ location:g.location, 'set-cookie':g.cookie }, data:'' };
+  } catch { return { redirect:'/#signin=not-ready' }; }
+}, { public:true });
+on('GET', teamGoogle.callback, async (ctx) => {
+  const c = cfg();
+  if (!c.teamGoogle.enabled) throw fail(404, 'Not found');
+  const clear = teamGoogle.clear(c);
+  try {
+    const google = await teamGoogle.authenticateGoogle(c, ctx.url.searchParams, parseCookies(ctx.req.headers.cookie).sf_team_oauth);
+    const session = teamGoogle.establish(c, google, (id) => startSession(ctx.res,id)['set-cookie']);
+    return { status:302, headers:{ location:'/', 'set-cookie':[clear,session], 'referrer-policy':'no-referrer' }, data:'' };
+  } catch (e) {
+    const tag = ['not-ready','not-approved'].includes(e.tag) ? e.tag : 'retry';
+    return { status:302, headers:{ location:'/#signin='+tag, 'set-cookie':clear, 'referrer-policy':'no-referrer' }, data:'' };
+  }
+}, { public:true });
 on('POST', '/api/auth/register', async (ctx) => {
+  if (cfg().teamGoogle.enabled) throw fail(403, 'Continue with Google to sign in.');
   if (get('SELECT 1 x FROM users')) throw fail(403, 'Registration is closed. Ask an admin to create your account.');
   const c=cfg();
   if (c.vercel && (!c.setupToken || c.setupToken.length < 24))
@@ -96,6 +120,7 @@ on('POST', '/api/auth/register', async (ctx) => {
   return { status: 200, headers: startSession(ctx.res, id), data: { user: publicUser(get('SELECT * FROM users WHERE id=?', id)) } };
 }, { public: true });
 on('POST', '/api/auth/login', async (ctx) => {
+  if (cfg().teamGoogle.enabled) throw fail(403, 'Continue with Google to sign in.');
   throttle(ctx.req.socket.remoteAddress);
   const u = get('SELECT * FROM users WHERE email=?', String(ctx.body.email || '').toLowerCase());
   if (!u || !checkPassword(String(ctx.body.password || ''), u.pass_hash)) throw fail(401, 'Wrong email or password');
@@ -110,6 +135,14 @@ on('GET', '/api/me', async (ctx) => { const a = authenticate(ctx.req); return { 
 
 on('GET', '/api/users', async () => all('SELECT id,email,name,role,created_at FROM users ORDER BY id'), { admin: true });
 on('POST', '/api/users', async (ctx) => {
+  if (cfg().teamGoogle.enabled) {
+    const email = teamGoogle.emailOf(ctx.body.email);
+    if (!teamGoogle.validTeamEmail(email)) throw fail(400, 'Enter a valid email address.');
+    const result = run('INSERT INTO users(email,name,pass_hash,role,created_at) VALUES(?,?,?,?,?) ON CONFLICT(email) DO NOTHING',
+      email, '', '!', ctx.body.role === 'admin' ? 'admin' : 'rep', now());
+    if (!result.changes) throw fail(409, 'That email already has access.');
+    return { id:Number(result.lastInsertRowid) };
+  }
   const { email, password, name, role } = ctx.body;
   if (!validEmail(email) || String(password || '').length < 8) throw fail(400, 'Valid email and a password of 8+ characters required');
   if (get('SELECT 1 x FROM users WHERE email=?', email.toLowerCase())) throw fail(409, 'That email already has an account');

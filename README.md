@@ -60,6 +60,19 @@ The Vercel configuration serves the public site and runs the API as a Node funct
 3. In Project Settings → Environment Variables, add **APP_SECRET** and **SETUP_TOKEN**, two distinct random strings. To generate each, run `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"` locally. Keep **APP_SECRET** stable for existing encrypted mailbox credentials, and keep both values out of Git and chat. Set **BASE_URL** to the public production URL if needed for OAuth; otherwise the app uses Vercel's supplied hostname.
 4. Redeploy, check `/healthz` for `{"ok":true}`, then open the site and enter **SETUP_TOKEN** to create the first admin. Later sign-ins use your account password, not the setup token. No mailbox keys are needed to try leads, accounts, and deals.
 
+### Continue with Google (passwordless team onboarding)
+
+Create a separate Google Auth Platform **Web application** OAuth client for sign-in, with the external audience for regular Gmail accounts. Use only `openid email profile`; do not use the Gmail mailbox OAuth client. Set its authorized redirect URI to your public production URL plus `/auth/team-google/callback` (exact scheme and hostname).
+
+Set these variables in Vercel **Production**:
+
+- `SIGN_IN_MODE=google`
+- `BASE_URL`: the exact HTTPS workspace URL used by teammates.
+- `SIGN_IN_GOOGLE_CLIENT_ID` and `SIGN_IN_GOOGLE_CLIENT_SECRET`: the new identity-only client.
+- `WORKSPACE_OWNER_EMAIL`: the exact Google email that can create the first admin on an empty workspace. Existing roles are not changed.
+
+Keep the existing database variables and `APP_SECRET` unchanged. The admin adds approved Google emails in **Settings → Team**. Teammates open the workspace and select **Continue with Google**. No Resend, app passwords, setup tokens, or access to Gmail are required. Preview does not allow production Google sign-in. Legacy password endpoints are disabled in Google sign-in mode, so test the owner login before sharing the link.
+
 The function does not run a background interval. Manual queue approval and **Sync now** in mailbox settings work without a cron job. To enable scheduled processing, set a strong **CRON_SECRET** and add a Vercel Cron entry for `/api/cron` with a schedule supported by your plan. Outbound auto-send remains separately opt-in. Do not expect minute-by-minute processing on a daily schedule.
 
 ## Connect your mailbox
