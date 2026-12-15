@@ -57,8 +57,22 @@ The Vercel configuration serves the public site and runs the API as a Node funct
 
 1. Import this repository in Vercel as **Other** (not Next.js). Select Node.js **22.x** or newer, use the repo root, and leave the repository's routing and output settings intact. Do not override the output directory or use a Static-only preset.
 2. In [Vercel Marketplace](https://vercel.com/marketplace/tursocloud), connect a Turso Cloud database to the SignalForge project. Confirm **TURSO_DATABASE_URL** and **TURSO_AUTH_TOKEN** exist in the deployment environment. Keep preview and production databases separate. A new database starts empty; if migrating real records, import a backup into the durable database before using the new deployment.
-3. In Project Settings → Environment Variables, add **APP_SECRET** and **SETUP_TOKEN**, two distinct random strings. To generate each, run `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"` locally. Keep **APP_SECRET** stable for existing encrypted mailbox credentials, and keep both values out of Git and chat. Set **BASE_URL** to the public production URL if needed for OAuth; otherwise the app uses Vercel's supplied hostname.
-4. Redeploy, check `/healthz` for `{"ok":true}`, then open the site and enter **SETUP_TOKEN** to create the first admin. Later sign-ins use your account password, not the setup token. No mailbox keys are needed to try leads, accounts, and deals.
+3. In **Project Settings → Environment Variables**, set a strong **APP_SECRET** using `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`. Keep it stable and out of Git and chat. Use the passwordless team setup below. For a legacy password deployment only, set a separate random **SETUP_TOKEN** and enter it at the first admin signup.
+4. Redeploy and verify `/healthz` returns `{"ok":true}`. No outbound mailbox keys are needed for leads, accounts, and deals.
+
+### Passwordless team access (recommended)
+
+Keep the existing Turso credentials and `APP_SECRET`. For **Production**, add:
+
+| Variable | Value |
+|---|---|
+| `SIGN_IN_MODE` | `email` |
+| `WORKSPACE_OWNER_EMAIL` | The exact owner mailbox for a new, empty workspace. Does not promote anyone in an existing workspace. |
+| `BASE_URL` | The public HTTPS home URL, e.g. `https://your-project.vercel.app` |
+| `RESEND_API_KEY` | A sending-only key for your verified Resend domain |
+| `SIGN_IN_FROM` | The verified sender, e.g. `SignalForge <signin@example.com>` |
+
+Disable click/open tracking for the authentication sender's domain and redeploy. The owner enters their name and email and opens the emailed link. After signing in, the owner adds teammate emails in **Settings → Team**. Teammates enter their own name and email on the same site. Unknown addresses can't join and receive no email. Existing accounts keep their roles but use email sign-in. The old password and setup-token APIs are disabled in email mode. Restore the previous deployment if necessary; the database migration is additive. Keep auth credentials and the production database out of Preview. Verify the owner's real sign-in email before announcing the rollout.
 
 The function does not run a background interval. Manual queue approval and **Sync now** in mailbox settings work without a cron job. To enable scheduled processing, set a strong **CRON_SECRET** and add a Vercel Cron entry for `/api/cron` with a schedule supported by your plan. Outbound auto-send remains separately opt-in. Do not expect minute-by-minute processing on a daily schedule.
 

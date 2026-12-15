@@ -8,6 +8,7 @@ import { openDb, get, all, run, now, tx, getSetting, setSetting, DEFAULT_SETTING
 import { hashPassword, checkPassword, sha256, token, signState, readState } from './crypto.js';
 import * as S from './service.js';
 import * as crm from './crm.js';
+import * as emailAuth from './email-auth.js';
 import { providers, saveMailbox } from './mail/index.js';
 import * as sequences from './sequences.js';
 import { handleMcp } from './mcp.js';
@@ -74,12 +75,25 @@ function startSession(res, userId) {
 on('GET', '/healthz', async () => ({ ok: get('SELECT 1 AS ok')?.ok === 1 }), { public: true });
 on('GET', '/api/bootstrap', async () => {
   const c=cfg();
+  if (c.emailAuth) return { authMode: 'email', emailSignInReady: emailAuth.mailReady(c) };
   const needsSetup=!get('SELECT 1 x FROM users');
   if (needsSetup && c.vercel && (!c.setupToken || c.setupToken.length < 24))
     throw fail(503, 'First-time setup requires SETUP_TOKEN in Vercel Project Settings (24 characters or more).');
   return { needsSetup, setupTokenRequired: needsSetup && !!c.setupToken };
 }, { public: true });
+function emailOnly(ctx) {
+  const c = cfg();
+  if (!c.emailAuth) throw fail(404, 'Email sign-in is disabled.');
+  if (ctx.req.headers['x-sf'] !== '1') throw fail(403, 'Missing X-SF header');
+  return c;
+}
+on('POST', '/api/auth/email/request', (ctx) => emailAuth.requestLink(emailOnly(ctx), ctx.body), { public: true });
+on('POST', '/api/auth/email/inspect', (ctx) => emailAuth.inspectLink(emailOnly(ctx), ctx.body.token), { public: true });
+on('POST', '/api/auth/email/confirm', (ctx) => emailAuth.redeemLink(emailOnly(ctx), ctx.body, (id) => ({
+  status: 200, headers: startSession(ctx.res, id), data: { user: publicUser(get('SELECT * FROM users WHERE id=?', id)) },
+})), { public: true });
 on('POST', '/api/auth/register', async (ctx) => {
+  if (cfg().emailAuth) throw fail(403, 'Sign in with your email link.');
   if (get('SELECT 1 x FROM users')) throw fail(403, 'Registration is closed. Ask an admin to create your account.');
   const c=cfg();
   if (c.vercel && (!c.setupToken || c.setupToken.length < 24))
@@ -96,6 +110,7 @@ on('POST', '/api/auth/register', async (ctx) => {
   return { status: 200, headers: startSession(ctx.res, id), data: { user: publicUser(get('SELECT * FROM users WHERE id=?', id)) } };
 }, { public: true });
 on('POST', '/api/auth/login', async (ctx) => {
+  if (cfg().emailAuth) throw fail(403, 'Sign in with your email link.');
   throttle(ctx.req.socket.remoteAddress);
   const u = get('SELECT * FROM users WHERE email=?', String(ctx.body.email || '').toLowerCase());
   if (!u || !checkPassword(String(ctx.body.password || ''), u.pass_hash)) throw fail(401, 'Wrong email or password');
@@ -110,6 +125,14 @@ on('GET', '/api/me', async (ctx) => { const a = authenticate(ctx.req); return { 
 
 on('GET', '/api/users', async () => all('SELECT id,email,name,role,created_at FROM users ORDER BY id'), { admin: true });
 on('POST', '/api/users', async (ctx) => {
+  if (cfg().emailAuth) {
+    const email = emailAuth.cleanEmail(ctx.body.email), name = emailAuth.cleanName(ctx.body.name);
+    if (!emailAuth.emailOk(email)) throw fail(400, 'Enter a valid email address.');
+    const result = run('INSERT INTO users(email,name,pass_hash,role,created_at) VALUES(?,?,?,?,?) ON CONFLICT(email) DO NOTHING',
+      email, name, '!', ctx.body.role === 'admin' ? 'admin' : 'rep', now());
+    if (!result.changes) throw fail(409, 'That email already has access.');
+    return { id: Number(result.lastInsertRowid) };
+  }
   const { email, password, name, role } = ctx.body;
   if (!validEmail(email) || String(password || '').length < 8) throw fail(400, 'Valid email and a password of 8+ characters required');
   if (get('SELECT 1 x FROM users WHERE email=?', email.toLowerCase())) throw fail(409, 'That email already has an account');

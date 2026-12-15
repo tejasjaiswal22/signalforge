@@ -36,6 +36,13 @@ export function cfg() {
     port,
     vercel,
     setupToken: e.SETUP_TOKEN,
+    emailAuth: e.SIGN_IN_MODE === 'email',
+    authMailer: {
+      key: e.RESEND_API_KEY?.trim(),
+      from: e.SIGN_IN_FROM?.trim(),
+      owner: e.WORKSPACE_OWNER_EMAIL?.trim().toLowerCase(),
+      api: !vercel && e.SIGN_IN_MAIL_API ? e.SIGN_IN_MAIL_API : 'https://api.resend.com/emails',
+    },
     baseUrl: (e.BASE_URL || (vercel && host ? `https://${host}` : `http://localhost:${port}`)).replace(/\/$/, ''),
     dataDir,
     secret,

@@ -73,6 +73,16 @@ export function openDb(file) {
       db.exec(CRM_BACKFILL);
       db.exec('INSERT INTO sf_schema_migrations(version) VALUES (1)');
     });
+    if (!db.prepare('SELECT 1 FROM sf_schema_migrations WHERE version=2').get()) tx(() => {
+      if (db.prepare('SELECT 1 FROM sf_schema_migrations WHERE version=2').get()) return;
+      db.exec(`CREATE TABLE IF NOT EXISTS email_signins (
+        token_hash TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL,
+        created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS email_signins_email_time ON email_signins(email,created_at);
+      CREATE INDEX IF NOT EXISTS email_signins_time ON email_signins(created_at);`);
+      db.exec('INSERT INTO sf_schema_migrations(version) VALUES (2)');
+    });
     return db;
   } catch (err) {
     try { db.close(); } catch {}
