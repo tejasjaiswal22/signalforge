@@ -51,3 +51,18 @@ td { padding: 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
 .step { border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-bottom: 10px; background: var(--bg); }
 code, .code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px; background: var(--soft); padding: 1px 6px; border-radius: 5px; } pre.code { padding: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
 @media (max-width: 820px) { .shell { grid-template-columns: 1fr; } .side { position: static; height: auto; flex-direction: row; flex-wrap: wrap; } .me { display: none; } .main { padding: 18px 14px 50px; } .two { grid-template-columns: 1fr; } }
+
+/* Accounts and opportunity board */
+.crm-link { color: var(--ink); font-weight: 650; text-underline-offset: 3px; }
+.crm-link:hover { color: var(--brand); }
+a.btn { color: var(--ink); text-decoration: none; display: inline-block; }
+.crm-board { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr)); gap: 12px; align-items: start; }
+.crm-column { border: 1px solid var(--line); background: var(--soft); border-radius: var(--radius); padding: 12px; min-width: 0; overflow-wrap: anywhere; }
+.crm-column-title h2 { font-size: 15px; margin: 0; }
+.crm-deal { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 10px; margin-top: 10px; overflow-wrap: anywhere; }
+.crm-next, .crm-signal { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.crm-signal { overflow-wrap: anywhere; }
+.crm-detail { grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); align-items: start; }
+.crm-form .crm-field { display: block; margin-bottom: 12px; }
+.crm-field input, .crm-field select, .crm-field textarea { display: block; margin-top: 4px; font-size: 14px; font-weight: 400; }
+.crm-form textarea { min-height: 70px; }

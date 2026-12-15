@@ -16,6 +16,16 @@ Zero npm dependencies. One Node process, one SQLite file. Runs anywhere Node 22 
 | **Learn** | Replies, unsubscribe requests and bounces are read back from the mailbox. Replies stop the sequence and move the lead. Unsubscribes and bounces go on a suppression list that is never emailed again. |
 | **Agents** | A built-in MCP server (`/mcp`) lets Claude, Cursor or Codex drive all of the above. |
 
+## Team CRM: from signal to deal
+
+- **Accounts** group outbound leads by normalized domain when available, with a company-name fallback. One account can have several contacts and deals.
+- From a lead, choose **Create / hand off deal**, assign a teammate, and set the next step. SignalForge captures the latest visible account signal and the source contact as they were at handoff, shares conversation snippets up to that point, and stops that lead’s active outbound sequences. A message already in flight may still complete.
+- **Deals** track qualification, discovery, proposal, won, and lost. The creator can follow the handoff; the current owner or an admin can edit it. Stage and ownership updates are recorded in the deal history.
+- The app is still **one workspace per installation**, not multi-client hosting. Use separate instances for separate clients.
+- For an existing deployment, take a SQLite backup before upgrading (use a proper online backup, or stop the app first). CRM tables are added and backfilled on startup; legacy leads and sequences stay intact. Test on a copy before deploying on a production database.
+
+CSV imports can include an optional **Signal Type** column (`funding`, `hiring`, `launch`, or `news`). Rows without a recognized type keep the existing manual-signal behavior.
+
 ## Safety rails (on by default)
 
 - Verified emails only. Unverified, risky and invalid addresses are blocked unless an admin turns that off.
@@ -25,6 +35,8 @@ Zero npm dependencies. One Node process, one SQLite file. Runs anywhere Node 22 
 - Per-mailbox daily limit (default 30), sending window with time zone, minimum gap between sends.
 - Auto-send is **off**. You review each email in the Queue first.
 - Mailbox tokens and passwords are encrypted at rest (AES-256-GCM, key derived from `APP_SECRET`).
+
+If the provider outcome is uncertain, the send queue does not retry that step automatically. Check the connected mailbox’s Sent folder before stopping the enrollment.
 
 ## Quick start
 

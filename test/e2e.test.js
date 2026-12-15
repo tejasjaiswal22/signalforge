@@ -29,20 +29,21 @@ test('setup, auth, CSRF and registration lock', async () => {
 });
 
 test('csv import, dedupe, scoring and signals via API', async () => {
-  const csv = 'Company,Name,Email,Title,Email Status,Signal,Industry\n'
-    + 'Acme Voice,Ann Lee,ann@acme.test,CEO,verified,Raised a seed round,Voice AI\n'
-    + 'Beta Co,Bo Chen,bo@beta.test,Intern,unknown,,Retail\n'
-    + 'Gamma,Gus Roe,gus@gamma.test,Founder,verified,Launched a voice agent,Voice AI\n'
-    + 'Delta,Di Poe,di@delta.test,Founder,verified,Hiring SDRs,SaaS\n';
+  const csv = 'Company,Name,Email,Title,Email Status,Signal,Industry,Signal Type\n'
+    + 'Acme Voice,Ann Lee,ann@acme.test,CEO,verified,Raised a seed round,Voice AI,funding\n'
+    + 'Beta Co,Bo Chen,bo@beta.test,Intern,unknown,,Retail,\n'
+    + 'Gamma,Gus Roe,gus@gamma.test,Founder,verified,Launched a voice agent,Voice AI,launch\n'
+    + 'Delta,Di Poe,di@delta.test,SDR,verified,Hiring SDRs,SaaS,hiring\n';
   const r = await h.api('POST', '/api/leads/import', { csv });
   assert.equal(r.created, 4);
   assert.equal((await h.api('POST', '/api/leads/import', { csv })).created, 0);
   const leads = await h.api('GET', '/api/leads');
   assert.equal(leads.length, 4);
-  assert.equal(leads[0].company, 'Acme Voice'); // best fit first
+  assert.equal(leads[0].company, 'Acme Voice'); // highest weighted signal plus a fitting decision-maker
   assert.ok(leads[0].score > leads.at(-1).score);
   const d = await h.api('GET', `/api/leads/${leads[0].id}`);
   assert.ok(d.score_reasons.some((x) => /signal/.test(x)));
+  assert.equal(d.signals[0].kind, 'funding');
   const sig = await h.api('POST', `/api/leads/${leads.at(-1).id}/signals`, { kind: 'hiring', text: 'Hiring: GTM Engineer' });
   assert.equal(sig.signals.length, 1);
   await assert.rejects(h.api('POST', `/api/leads/${leads[0].id}/signals`, { text: ' ' }), /400/);
@@ -80,13 +81,19 @@ test('gmail: queue gates, sends, threads follow-ups, manual steps, and respects 
   await assert.rejects(h.api('POST', `/api/queue/${qb.enrollmentId}/send`), /400|Missing|verified/);
   assert.equal(h.mock.state.sent.length, 0);
 
-  const s1 = await h.api('POST', `/api/queue/${qa.enrollmentId}/send`);
-  assert.ok(s1.sent);
+  const attempts = await Promise.allSettled([
+    h.api('POST', `/api/queue/${qa.enrollmentId}/send`, { step: qa.step }),
+    h.api('POST', `/api/queue/${qa.enrollmentId}/send`, { step: qa.step }),
+  ]);
+  assert.equal(attempts.filter((r) => r.status === 'fulfilled' && r.value.sent).length, 1);
+  assert.equal(attempts.filter((r) => r.status === 'rejected' && r.reason.status === 409).length, 1);
+  assert.equal(h.mock.state.sent.length, 1);
   const m1 = h.mock.state.sent[0];
   assert.equal(m1.headers.to, 'ann@acme.test'); assert.equal(m1.headers.from, 'Tejas <me@gmail.test>'); assert.match(m1.headers['list-unsubscribe'], /mailto:me@gmail.test/);
   assert.match(m1.body, /Hi Ann,/); assert.match(m1.body, /Tejas$/m);
   assert.equal((await h.api('GET', `/api/leads/${acme.id}`)).stage, 'contacted');
   assert.equal((await h.api('GET', '/api/queue')).some((x) => x.lead.id === acme.id), false); // next step is in 3 days
+  await assert.rejects(h.api('POST', `/api/queue/${qa.enrollmentId}/send`, { step: qa.step + 1 }), /not due yet/);
 
   due(acme.id);
   q = await h.api('GET', '/api/queue'); const li = q.find((x) => x.lead.id === acme.id);
@@ -255,4 +262,25 @@ test('sequence validation and discovery import', async () => {
   const imp = await h.api('POST', '/api/discover/import', { items: [{ company: 'Disco Inc', domain: 'disco.test', text: 'Hiring a GTM engineer', url: 'https://x', kind: 'hiring', source: 'hn' }] });
   assert.equal(imp.imported, 1);
   assert.ok((await h.api('GET', '/api/leads?q=Disco'))[0].signal.text.includes('GTM'));
+});
+
+test('an unconfirmed provider outcome stays blocked instead of retrying', async () => {
+  const lead = await h.api('POST', '/api/leads', { company: 'Unconfirmed Outcome', contact_name: 'Ada Doe',
+    email: 'ada@unconfirmed.test', email_status: 'verified', title: 'CEO', signal: 'Launched new service' });
+  await h.api('POST', '/api/enroll', { leadIds: [lead.id], sequenceId: seq.id, mailboxId: gmailId });
+  const item = (await h.api('GET', '/api/queue')).find((q) => q.lead.id === lead.id);
+  const sendPath = `/api/queue/${item.enrollmentId}/send`;
+  const original = process.env.GMAIL_API;
+  const before = h.mock.state.sent.length;
+  try {
+    // Still the local mock server; this mock route returns a non-success result.
+    process.env.GMAIL_API = `${h.mock.base}/unconfirmed-mail-result`;
+    await assert.rejects(h.api('POST', sendPath, { step: item.step }));
+  } finally { process.env.GMAIL_API = original; }
+  assert.equal(db.get('SELECT state FROM send_attempts WHERE enrollment_id=? AND step=0', item.enrollmentId).state, 'uncertain');
+  const blocked = (await h.api('GET', '/api/queue')).find((q) => q.lead.id === lead.id);
+  assert.equal(blocked.ready, false);
+  assert.match(blocked.blocker, /check Sent mail/i);
+  await assert.rejects(h.api('POST', sendPath, { step: item.step }), /409/);
+  assert.equal(h.mock.state.sent.length, before);
 });

@@ -1,4 +1,5 @@
 import * as S from './service.js';
+import { requireMailboxAccess, requireEnrollmentAccess } from './sequences.js';
 
 // MCP server over Streamable HTTP (JSON responses). Lets Claude, Cursor, Codex etc. drive SignalForge.
 const obj = (properties = {}, required = []) => ({ type: 'object', properties, required });
@@ -23,11 +24,11 @@ export const TOOLS = [
   { name: 'enrich_lead', description: 'Find the contact email via Apollo (1 credit, daily cap applies). Only Apollo-verified emails are marked verified.', inputSchema: obj({ lead_id: num('lead id') }, ['lead_id']),
     run: (u, a) => { S.mustLead(u, a.lead_id); return S.enrichLead(a.lead_id, u.id); } },
   { name: 'enroll_lead', description: 'Enroll a lead in a sequence, sending from one of your connected mailboxes. Emails are queued for approval unless auto-send is on.', inputSchema: obj({ lead_id: num('lead id'), sequence_id: num('sequence id'), mailbox_id: num('mailbox id') }, ['lead_id', 'sequence_id']),
-    run: (u, a) => { S.mustLead(u, a.lead_id); return S.enroll(a.lead_id, a.sequence_id, a.mailbox_id, u.id); } },
+    run: (u, a) => { S.mustLead(u, a.lead_id); const mb = requireMailboxAccess(u, a.mailbox_id); return S.enroll(a.lead_id, a.sequence_id, mb?.id, u.id); } },
   { name: 'get_queue', description: 'Steps due now, rendered, with the reason any is blocked. Nothing is sent by this call.', inputSchema: obj(),
     run: (u) => S.dueQueue(u) },
-  { name: 'send_queue_item', description: 'Send one due queue item after you have checked its text. This sends a real email.', inputSchema: obj({ enrollment_id: num('from get_queue') }, ['enrollment_id']),
-    run: (u, a) => S.sendStep(a.enrollment_id, u.id) },
+  { name: 'send_queue_item', description: 'Send one due queue item after the user approves its text. This sends a real email.', inputSchema: obj({ enrollment_id: num('from get_queue'), step: num('one-based step number from get_queue') }, ['enrollment_id', 'step']),
+    run: (u, a) => { requireEnrollmentAccess(u, a.enrollment_id); if (!Number.isSafeInteger(a.step) || a.step < 1) throw new Error('Provide the step number from get_queue'); return S.sendStep(a.enrollment_id, u.id, a.step); } },
 ];
 
 export async function handleMcp(user, msg) {

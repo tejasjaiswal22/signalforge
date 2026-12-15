@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { cfg } from './config.js';
+import { CRM_SCHEMA, CRM_BACKFILL } from './crm-schema.js';
 
 let db;
 
@@ -32,6 +33,10 @@ CREATE TABLE IF NOT EXISTS enrollments(
   id INTEGER PRIMARY KEY, lead_id INTEGER NOT NULL, sequence_id INTEGER NOT NULL, mailbox_id INTEGER,
   step INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', next_at INTEGER NOT NULL,
   thread_id TEXT, last_provider_id TEXT, root_subject TEXT, created_at INTEGER NOT NULL, UNIQUE(lead_id, sequence_id));
+CREATE TABLE IF NOT EXISTS send_attempts(
+  enrollment_id INTEGER NOT NULL REFERENCES enrollments(id) ON DELETE CASCADE, step INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('sending','sent','uncertain')), claimed_at INTEGER NOT NULL,
+  PRIMARY KEY(enrollment_id,step));
 CREATE TABLE IF NOT EXISTS messages(
   id INTEGER PRIMARY KEY, lead_id INTEGER, enrollment_id INTEGER, mailbox_id INTEGER, direction TEXT NOT NULL,
   provider_id TEXT, thread_id TEXT, rfc_id TEXT, subject TEXT, snippet TEXT, at INTEGER NOT NULL,
@@ -47,6 +52,15 @@ export function openDb(file) {
   db = new DatabaseSync(file || path.join(cfg().dataDir, 'app.db'));
   db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
   db.exec(SCHEMA);
+  db.exec('BEGIN');
+  try {
+    db.exec(CRM_SCHEMA);
+    db.exec(CRM_BACKFILL);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
   return db;
 }
 

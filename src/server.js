@@ -6,6 +6,7 @@ import { cfg } from './config.js';
 import { openDb, get, all, run, now, getSetting, setSetting, DEFAULT_SETTINGS } from './db.js';
 import { hashPassword, checkPassword, sha256, token, signState, readState } from './crypto.js';
 import * as S from './service.js';
+import * as crm from './crm.js';
 import { providers, saveMailbox } from './mail/index.js';
 import * as sequences from './sequences.js';
 import { handleMcp } from './mcp.js';
@@ -137,13 +138,23 @@ on('GET', '/api/discover', async (ctx) => S.discover(ctx.url.searchParams.get('s
 on('POST', '/api/discover/import', async (ctx) => {
   let n = 0;
   for (const it of (ctx.body.items || []).slice(0, 100)) {
-    const r = upsertLead({ company: it.company, domain: it.domain }, ctx.user.id, `discover:${it.source || 'web'}`);
+    const r = upsertLead({ company: it.company, domain: it.domain }, ctx.user.id, `discover:${it.source || 'web'}`, { allowCrossOwner: ctx.user.role === 'admin' });
     if (r.error) continue;
     S.addSignal(r.id, { kind: it.kind || 'news', text: it.text || it.company, url: it.url, at: it.at });
     await S.scoreLead(r.id, { useLlm: false }); n++;
   }
   return { imported: n };
 });
+
+// ---------------- accounts, deals and handoffs ----------------
+on('GET', '/api/team', async () => crm.listTeam());
+on('GET', '/api/accounts', async (ctx) => crm.listAccounts(ctx.user, ctx.url.searchParams.get('q')));
+on('GET', '/api/accounts/:id', async (ctx) => crm.accountDetail(ctx.user, ctx.params.id));
+on('GET', '/api/deals', async (ctx) => crm.listDeals(ctx.user));
+on('GET', '/api/deals/insights', async (ctx) => crm.dealInsights(ctx.user));
+on('GET', '/api/deals/:id', async (ctx) => crm.dealDetail(ctx.user, ctx.params.id));
+on('POST', '/api/deals', async (ctx) => ({ status: 201, data: crm.createDeal(ctx.user,ctx.body) }));
+on('PATCH', '/api/deals/:id', async (ctx) => crm.patchDeal(ctx.user,ctx.params.id,ctx.body));
 
 // ---------------- sequences + queue ----------------
 function validateSteps(steps) {
@@ -176,7 +187,7 @@ on('DELETE', '/api/sequences/:id', async (ctx) => {
 });
 on('POST', '/api/enroll', async (ctx) => {
   const { leadIds, sequenceId, mailboxId } = ctx.body;
-  if (mailboxId) { const mb = get('SELECT user_id FROM mailboxes WHERE id=?', Number(mailboxId)); if (!mb || (mb.user_id !== ctx.user.id && ctx.user.role !== 'admin')) throw fail(403, 'That mailbox is not yours'); }
+  sequences.requireMailboxAccess(ctx.user,mailboxId);
   const out = { enrolled: 0, existing: 0, errors: [] };
   for (const id of leadIds || []) {
     try { S.mustLead(ctx.user, id); const r = S.enroll(Number(id), Number(sequenceId), mailboxId ? Number(mailboxId) : null, ctx.user.id); out[r.existing ? 'existing' : 'enrolled']++; }
@@ -185,13 +196,12 @@ on('POST', '/api/enroll', async (ctx) => {
   return out;
 });
 on('GET', '/api/queue', async (ctx) => S.dueQueue(ctx.user));
-const ownsEnrollment = (u, id) => {
-  const e = get('SELECT e.*, m.user_id mu, l.owner_id lo FROM enrollments e JOIN leads l ON l.id=e.lead_id LEFT JOIN mailboxes m ON m.id=e.mailbox_id WHERE e.id=?', Number(id));
-  if (!e || (u.role !== 'admin' && e.mu !== u.id && e.lo !== u.id)) throw fail(404, 'Not found');
-};
-on('POST', '/api/queue/:id/send', async (ctx) => { ownsEnrollment(ctx.user, ctx.params.id); return sequences.sendStep(Number(ctx.params.id), ctx.user.id); });
-on('POST', '/api/queue/:id/skip', async (ctx) => { ownsEnrollment(ctx.user, ctx.params.id); sequences.skipStep(Number(ctx.params.id), ctx.user.id); return { ok: true }; });
-on('POST', '/api/queue/:id/stop', async (ctx) => { ownsEnrollment(ctx.user, ctx.params.id); sequences.stopEnrollment(Number(ctx.params.id)); return { ok: true }; });
+on('POST', '/api/queue/:id/send', async (ctx) => {
+  sequences.requireEnrollmentAccess(ctx.user,ctx.params.id);
+  return sequences.sendStep(Number(ctx.params.id),ctx.user.id,ctx.body?.step);
+});
+on('POST', '/api/queue/:id/skip', async (ctx) => { sequences.requireEnrollmentAccess(ctx.user,ctx.params.id); sequences.skipStep(Number(ctx.params.id),ctx.user.id); return { ok: true }; });
+on('POST', '/api/queue/:id/stop', async (ctx) => { sequences.requireEnrollmentAccess(ctx.user,ctx.params.id); sequences.stopEnrollment(Number(ctx.params.id)); return { ok: true }; });
 
 // ---------------- mailboxes ----------------
 const mailboxView = (m) => ({ id: m.id, provider: m.provider, email: m.email, status: m.status, daily_limit: m.daily_limit, last_sync: m.last_sync, last_error: m.last_error, sent_today: sequences.sentToday(m.id) });
