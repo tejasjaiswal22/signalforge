@@ -50,7 +50,8 @@ async function boot() {
   shell(); route();
 }
 async function authScreen() {
-  const { needsSetup,setupTokenRequired } = await api('GET', '/api/bootstrap');
+  const { needsSetup,setupTokenRequired,authMode,emailSignInReady } = await api('GET', '/api/bootstrap');
+  if (authMode === 'email') return emailScreen(emailSignInReady);
   const email = h('input', { type: 'email', placeholder: 'you@company.com', autocomplete: 'username' });
   const pw = h('input', { type: 'password', placeholder: needsSetup ? 'At least 8 characters' : 'Password', autocomplete: needsSetup ? 'new-password' : 'current-password' });
   const name = h('input', { placeholder: 'Your name (used as sender name)' });
@@ -66,6 +67,49 @@ async function authScreen() {
     h('h1', null, needsSetup ? 'Set up your workspace' : 'Welcome back'),
     h('p', { class: 'sub' }, needsSetup ? 'The first account becomes the admin. Add teammates later in Settings.' : 'Sign in to your outbound workspace.'),
     h('div', { class: 'card' }, needsSetup && field('Name', name), field('Email', email), field('Password', pw), setupTokenRequired && field('Setup token', setup), btn)));
+}
+
+async function emailScreen(ready) {
+  const content = h('div', { class: 'card' });
+  const title = h('h1', null, 'Sign in to SignalForge');
+  const desc = h('p', { class: 'sub' }, 'We’ll email you a secure sign-in link. No password needed.');
+  fill($('#app'), h('div', { class: 'login' },
+    h('div', { class: 'brand', style: 'padding-left:0' }, h('i', null, svgLogo()), 'SignalForge'),
+    title, desc, content));
+  if (!ready) {
+    fill(content, h('p', { role:'alert' }, 'Email sign-in is temporarily unavailable. Contact your workspace admin.'));
+    return;
+  }
+  const message = h('div', { role:'status', 'aria-live':'polite' });
+  const name = h('input', { id:'signin-name', autocomplete:'name', maxlength:100, placeholder:'Your name' });
+  const email = h('input', { id:'signin-email', type:'email', required:true, maxlength:254, autocomplete:'email', placeholder:'you@company.com' });
+  const send = h('button', { class:'btn pri', style:'width:100%', type:'submit' }, 'Email me a sign-in link');
+  const linkToken = new URLSearchParams(location.hash.slice(1)).get('sign-in');
+  function showForm() {
+    title.textContent = 'Sign in to SignalForge';
+    desc.textContent = 'We’ll email you a secure sign-in link. No password needed.';
+    const row = (label, el) => h('div', { class:'f' }, h('label', { for:el.id }, label), el);
+    fill(content, h('form', { onsubmit:(e) => {
+      e.preventDefault();
+      run(send, async () => {
+        await api('POST', '/api/auth/email/request', { name:name.value, email:email.value });
+        message.textContent = 'If this email has access, a sign-in link is on its way. Check spam if you don’t see it. If you’re new, ask your workspace admin to add your email.';
+      });
+    } }, row('Name (optional)', name), row('Email', email), send, message));
+  }
+  if (!linkToken) { showForm(); return; }
+  history.replaceState(null, '', location.pathname + location.search);
+  try {
+    const account = await api('POST', '/api/auth/email/inspect', { token:linkToken });
+    title.textContent = 'Confirm your sign-in';
+    desc.textContent = 'Only continue if this is your email address.';
+    const confirm = h('button', { class:'btn pri', type:'button', onclick:() => run(confirm, async () => {
+      await api('POST', '/api/auth/email/confirm', { token:linkToken, email:account.email });
+      await boot();
+    }) }, 'Continue to SignalForge');
+    fill(content, h('p', null, 'Signing in as ', h('b', null, account.email)), confirm,
+      h('button', { class:'btn', type:'button', onclick:showForm }, 'Use a different email'));
+  } catch (e) { message.textContent = e.message; showForm(); }
 }
 
 function shell() {
@@ -496,10 +540,12 @@ async function settings(m, qs) {
     h('button', { class: 'btn', onclick: (b) => run(b.target, async () => { const r = await api('POST', '/api/keys', { label: 'mcp' }); keyOut.replaceChildren(h('div', { class: 'notice ok' }, 'Copy this key now, it is shown once.'), h('pre', { class: 'code' }, r.key), h('div', { class: 'muted small' }, 'Claude Code:'), h('pre', { class: 'code' }, `claude mcp add --transport http signalforge ${location.origin}/mcp --header "Authorization: Bearer ${r.key}"`)); }) }, 'Create API key'), keyOut));
 
   if (admin) {
-    const users = await api('GET', '/api/users'); const u = {};
+    const [users, auth] = await Promise.all([api('GET', '/api/users'), api('GET', '/api/bootstrap')]); const u = {};
+    const emailMode = auth.authMode === 'email';
     put(m, h('div', { class: 'card' }, h('h2', null, 'Team'), users.map((x) => h('div', { class: 'row small', style: 'margin-bottom:4px' }, h('b', null, x.name || x.email), x.email, pill(x.role))),
       h('h3', null, 'Add teammate'), h('div', { class: 'two' }, field('Email', (u.email = h('input', { type: 'email' }))), field('Name', (u.name = h('input')))),
-      h('div', { class: 'two' }, field('Temporary password (8+ chars)', (u.password = h('input', { type: 'text' }))), field('Role', (u.role = h('select', null, h('option', { value: 'rep' }, 'rep (own leads and mailboxes)'), h('option', { value: 'admin' }, 'admin'))))),
+      h('div', { class: 'two' }, !emailMode && field('Temporary password (8+ chars)', (u.password = h('input', { type: 'text' }))), field('Role', (u.role = h('select', null, h('option', { value: 'rep' }, 'rep (own leads and mailboxes)'), h('option', { value: 'admin' }, 'admin'))))),
+      emailMode && h('p', { class:'muted small' }, 'Add their email once. They can then open SignalForge and request their own sign-in link.'),
       h('button', { class: 'btn', onclick: (b) => run(b.target, async () => { await api('POST', '/api/users', Object.fromEntries(Object.entries(u).map(([k, v]) => [k, v.value]))); route(); }, 'Teammate added') }, 'Add teammate')));
   }
 }
