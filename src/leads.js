@@ -38,6 +38,7 @@ const ALIASES = {
   industry: ['industry', 'vertical', 'sector'],
   size: ['size', 'employees', 'company size', 'headcount', '# employees'],
   signal: ['signal', 'buying signal', 'trigger'],
+  signal_kind: ['signal kind', 'signal_kind', 'signal type', 'buying signal type', 'trigger type'],
   signal_url: ['signal url', 'signal_url', 'signal link', 'source url'],
   notes: ['notes', 'note', 'comment'],
 };
@@ -78,7 +79,7 @@ export function findExisting({ email, domain, contact_name, company }) {
   return null;
 }
 
-export function upsertLead(input, ownerId, source = 'manual') {
+export function upsertLead(input, ownerId, source = 'manual', { allowCrossOwner = false } = {}) {
   const email = validEmail(input.email) ? input.email.trim().toLowerCase() : null;
   const domain = cleanDomain(input.domain) || (email && !FREE.has(email.split('@')[1]) ? email.split('@')[1] : '');
   const contact_name = (input.contact_name || [input.first_name, input.last_name].filter(Boolean).join(' ')).trim();
@@ -93,6 +94,7 @@ export function upsertLead(input, ownerId, source = 'manual') {
   const ex = findExisting({ email, domain, contact_name, company: rec.company });
   const t = now();
   if (ex) {
+    if (!allowCrossOwner && ex.owner_id != null && ex.owner_id !== ownerId) return { error: 'Matching lead cannot be modified' };
     // Fill gaps only; never overwrite what a human already set.
     const sets = []; const vals = [];
     for (const [k, v] of Object.entries(rec)) {
@@ -110,7 +112,7 @@ export function upsertLead(input, ownerId, source = 'manual') {
   return { id: Number(r.lastInsertRowid), created: true };
 }
 
-export function importCsv(text, ownerId, addSignal) {
+export function importCsv(text, ownerId, addSignal, options) {
   const rows = parseCsv(text);
   if (rows.length < 2) return { created: 0, updated: 0, skipped: 0, errors: ['CSV needs a header row and at least one data row'] };
   const m = mapHeaders(rows[0]);
@@ -120,10 +122,13 @@ export function importCsv(text, ownerId, addSignal) {
   rows.slice(1).forEach((r, idx) => {
     const g = (k) => (m[k] === undefined ? '' : (r[m[k]] || '').trim());
     const obj = Object.fromEntries(Object.keys(ALIASES).map((k) => [k, g(k)]));
-    const out = upsertLead(obj, ownerId, 'csv');
+    const out = upsertLead(obj, ownerId, 'csv', options);
     if (out.error) { res.skipped++; res.errors.push(`row ${idx + 2}: ${out.error}`); return; }
     res[out.created ? 'created' : 'updated']++; res.ids.push(out.id);
-    if (obj.signal) addSignal(out.id, { kind: 'manual', text: obj.signal, url: obj.signal_url || null });
+    if (obj.signal) {
+      const kind = obj.signal_kind.toLowerCase();
+      addSignal(out.id, { kind: ['hiring', 'funding', 'launch', 'news'].includes(kind) ? kind : 'manual', text: obj.signal, url: obj.signal_url || null });
+    }
   });
   return res;
 }

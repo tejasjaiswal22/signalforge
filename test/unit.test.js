@@ -37,6 +37,22 @@ test('import reports unusable csv clearly', () => {
   assert.match(importCsv('company\n', 1, () => {}).errors[0], /header row/);
 });
 
+test('duplicate handling keeps records private across owners', async () => {
+  const { createLead, importLeads } = await import('../src/service.js');
+  const { get } = await import('../src/db.js');
+  const owner = { id: 701, role: 'rep' };
+  const colleague = { id: 702, role: 'rep' };
+  const lead = await createLead(owner, { company: 'Private Lead Fixture', email: 'ada@import-fixture.test' });
+  await assert.rejects(createLead(colleague, { email: 'ada@import-fixture.test', notes: 'Shared notes' }), /cannot be modified/);
+  const report = await importLeads(colleague, 'Email,Title,Signal\nada@import-fixture.test,Founder,New office\n');
+  assert.equal(report.skipped, 1);
+  assert.deepEqual(report.ids, []);
+  const untouched = get('SELECT notes,title FROM leads WHERE id=?', lead.id);
+  assert.equal(untouched.notes, null);
+  assert.equal(untouched.title, null);
+  assert.equal(get('SELECT count(*) AS n FROM signals WHERE lead_id=?', lead.id).n, 0);
+});
+
 test('email validation', () => {
   assert.ok(validEmail('a@b.co')); assert.ok(!validEmail('a@b')); assert.ok(!validEmail('a b@c.com'));
   assert.equal(emailKey('J.Doe+tag@Gmail.com'), 'jdoe@gmail.com'); assert.equal(emailKey('J.Doe+tag@corp.com'), 'j.doe@corp.com');

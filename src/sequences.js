@@ -67,6 +67,23 @@ export function checkSend(p) {
   return { ok: true };
 }
 
+export function requireMailboxAccess(user, id) {
+  if (id == null || id === '') return null;
+  const mailbox = get('SELECT id, user_id FROM mailboxes WHERE id=?', Number(id));
+  if (!mailbox || (user.role !== 'admin' && mailbox.user_id !== user.id)) throw fail(403, 'That mailbox is not yours');
+  return mailbox;
+}
+
+export function requireEnrollmentAccess(user, id) {
+  const e = get(`SELECT e.*, l.owner_id lead_owner, m.user_id mailbox_owner
+    FROM enrollments e JOIN leads l ON l.id=e.lead_id LEFT JOIN mailboxes m ON m.id=e.mailbox_id WHERE e.id=?`, Number(id));
+  if (!e || (user.role !== 'admin' && (
+    (e.lead_owner != null && e.lead_owner !== user.id) ||
+    (e.mailbox_id != null ? e.mailbox_owner !== user.id : e.lead_owner !== user.id)
+  ))) throw fail(404, 'Not found');
+  return e;
+}
+
 export function enroll(leadId, sequenceId, mailboxId, userId) {
   const lead = get('SELECT * FROM leads WHERE id=?', leadId);
   const seq = get('SELECT * FROM sequences WHERE id=?', sequenceId);
@@ -84,21 +101,33 @@ export function enroll(leadId, sequenceId, mailboxId, userId) {
 function advance(enr, seq) {
   const st = steps(seq);
   const next = st[enr.step + 1];
-  if (!next) return run("UPDATE enrollments SET step=step+1, status='completed' WHERE id=?", enr.id);
+  if (!next) return run("UPDATE enrollments SET step=step+1, status='completed' WHERE id=? AND step=? AND status='active'", enr.id, enr.step);
   const delay = Math.max(0, (next.day ?? 0) - (st[enr.step].day ?? 0));
-  run('UPDATE enrollments SET step=step+1, next_at=? WHERE id=?', now() + delay * DAY, enr.id);
+  run("UPDATE enrollments SET step=step+1, next_at=? WHERE id=? AND step=? AND status='active'", now() + delay * DAY, enr.id, enr.step);
 }
 
-export async function sendStep(enrId, userId) {
+const attemptBlocker = (enr) => {
+  const a = get('SELECT state FROM send_attempts WHERE enrollment_id=? AND step=?', enr.id, enr.step);
+  if (!a) return null;
+  return a.state === 'sending'
+    ? 'This step is already claimed. If it stays blocked, check Sent mail before stopping the enrollment.'
+    : 'This step was already attempted. Check Sent mail before stopping the enrollment; automatic retry is blocked.';
+};
+
+export async function sendStep(enrId, userId, expectedStep) {
   const enr = get('SELECT * FROM enrollments WHERE id=?', enrId);
   if (!enr || enr.status !== 'active') throw fail(400, 'Enrollment is not active');
+  if (expectedStep != null && Number(expectedStep) !== enr.step + 1) throw fail(409, 'The queue changed. Refresh before sending.');
+  if (enr.next_at > now()) throw fail(409, 'This step is not due yet');
   const p = preview(enr);
   if (!p) throw fail(400, 'No such step');
   const chk = checkSend(p);
   if (!chk.ok) throw fail(400, chk.reason);
   if (p.channel !== 'email') { // manual task (LinkedIn, call): the human did it, we advance
-    advance(enr, p.seq);
-    logActivity(p.lead.id, userId, p.channel, `Done: ${p.step.note || p.channel}`);
+    tx(() => {
+      advance(enr, p.seq);
+      logActivity(p.lead.id, userId, p.channel, `Done: ${p.step.note || p.channel}`);
+    });
     return { done: true, channel: p.channel };
   }
   let thread = null;
@@ -106,10 +135,15 @@ export async function sendStep(enrId, userId) {
     const last = get("SELECT * FROM messages WHERE enrollment_id=? AND direction='out' ORDER BY at DESC LIMIT 1", enr.id);
     thread = { threadId: enr.thread_id, providerId: enr.last_provider_id, rfcId: last?.rfc_id || null };
   }
+  // Persist the claim before provider I/O. On ambiguous failures or a crash, do not retry automatically.
+  const claim = run(`INSERT OR IGNORE INTO send_attempts(enrollment_id,step,state,claimed_at)
+    SELECT id,step,'sending',? FROM enrollments WHERE id=? AND step=? AND status='active' AND next_at<=?`, now(), enr.id, enr.step, now());
+  if (!Number(claim.changes)) throw fail(409, attemptBlocker(enr) || 'This step changed. Refresh the queue.');
   let res;
   try {
     res = await sendVia(p.mb, { to: p.lead.email, subject: p.subject, text: p.text, fromName: senderOf(p.mb), thread });
   } catch (e) {
+    run("UPDATE send_attempts SET state='uncertain' WHERE enrollment_id=? AND step=?", enr.id, enr.step);
     if (/\b(401|403)\b|invalid_grant|AUTH|authentication/i.test(e.message))
       run("UPDATE mailboxes SET status='error', last_error=? WHERE id=?", `Reconnect needed: ${e.message.slice(0, 120)}`, p.mb.id);
     throw e;
@@ -118,7 +152,8 @@ export async function sendStep(enrId, userId) {
     run('INSERT OR IGNORE INTO messages(lead_id,enrollment_id,mailbox_id,direction,provider_id,thread_id,rfc_id,subject,snippet,at) VALUES(?,?,?,?,?,?,?,?,?,?)',
       p.lead.id, enr.id, p.mb.id, 'out', res.providerId, res.threadId, res.rfcId, p.subject, p.text.slice(0, 200), now());
     run('UPDATE enrollments SET thread_id=?, last_provider_id=?, root_subject=COALESCE(root_subject, ?) WHERE id=?', res.threadId, res.providerId, p.subject, enr.id);
-    if (['new', 'sequenced'].includes(p.lead.stage)) run("UPDATE leads SET stage='contacted', updated_at=? WHERE id=?", now(), p.lead.id);
+    run("UPDATE leads SET stage='contacted', updated_at=? WHERE id=? AND stage IN ('new','sequenced')", now(), p.lead.id);
+    run("UPDATE send_attempts SET state='sent' WHERE enrollment_id=? AND step=?", enr.id, enr.step);
     advance(enr, p.seq);
     logActivity(p.lead.id, userId, 'email', `Sent step ${enr.step + 1}: ${p.subject}`);
   });
@@ -128,6 +163,8 @@ export async function sendStep(enrId, userId) {
 export function skipStep(enrId, userId) {
   const enr = get('SELECT * FROM enrollments WHERE id=?', enrId);
   if (!enr || enr.status !== 'active') throw fail(400, 'Enrollment is not active');
+  const blocker = attemptBlocker(enr);
+  if (blocker) throw fail(409, blocker);
   advance(enr, get('SELECT * FROM sequences WHERE id=?', enr.sequence_id));
   logActivity(enr.lead_id, userId, 'skip', `Skipped step ${enr.step + 1}`);
 }
@@ -138,12 +175,13 @@ export function stopEnrollment(enrId, status = 'stopped') {
 
 export function dueQueue(user) {
   const rows = all(`SELECT e.* FROM enrollments e JOIN leads l ON l.id=e.lead_id LEFT JOIN mailboxes m ON m.id=e.mailbox_id
-    WHERE e.status='active' AND e.next_at<=? ${user.role === 'admin' ? '' : 'AND (m.user_id=? OR l.owner_id=?)'} ORDER BY e.next_at LIMIT 200`,
-  ...(user.role === 'admin' ? [now()] : [now(), user.id, user.id]));
+    WHERE e.status='active' AND e.next_at<=? ${user.role === 'admin' ? '' : 'AND (l.owner_id IS NULL OR l.owner_id=?) AND (m.user_id=? OR (e.mailbox_id IS NULL AND l.owner_id=?))'} ORDER BY e.next_at LIMIT 200`,
+  ...(user.role === 'admin' ? [now()] : [now(), user.id, user.id, user.id]));
   return rows.map((e) => {
     const p = preview(e);
     if (!p) return null;
-    const chk = checkSend(p);
+    const blocker = attemptBlocker(e);
+    const chk = blocker ? { ok: false, reason: blocker } : checkSend(p);
     return { enrollmentId: e.id, step: e.step + 1, of: steps(p.seq).length, channel: p.channel, lead: { id: p.lead.id, company: p.lead.company, name: p.lead.contact_name, email: p.lead.email, score: p.lead.score, email_status: p.lead.email_status },
       sequence: p.seq.name, mailbox: p.mb?.email || null, subject: p.subject, text: p.text, note: p.step.note || '', words: p.words, ready: chk.ok, blocker: chk.ok ? null : chk.reason };
   }).filter(Boolean);
@@ -219,8 +257,8 @@ export async function tick() {
     const due = all("SELECT * FROM enrollments WHERE status='active' AND mailbox_id=? AND next_at<=? ORDER BY next_at", mb.id, now());
     for (const e of due) {
       const p = preview(e);
-      if (!p || p.channel !== 'email' || !checkSend(p).ok) continue;
-      try { await sendStep(e.id, null); out.sent++; } catch (err) { out.errors.push(`send ${p.lead.email}: ${err.message}`); }
+      if (!p || p.channel !== 'email' || !checkSend(p).ok || attemptBlocker(e)) continue;
+      try { await sendStep(e.id, null, e.step + 1); out.sent++; } catch (err) { out.errors.push(`send ${p.lead.email}: ${err.message}`); }
       break;
     }
   }

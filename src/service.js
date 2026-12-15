@@ -1,4 +1,4 @@
-import { all, get, run, now, logActivity, getSetting } from './db.js';
+import { all, get, run, now, tx, logActivity, getSetting } from './db.js';
 import { upsertLead, setStage, importCsv, checkMx, STAGES } from './leads.js';
 import { scoreLead, tier } from './scoring.js';
 import { addSignal, detectHiring, discover, listSignals } from './signals.js';
@@ -20,7 +20,7 @@ export function listLeads(u, { stage, q, minScore, limit = 300 } = {}) {
   if (stage) { w.push('stage=?'); a.push(stage); }
   if (minScore) { w.push('score>=?'); a.push(Number(minScore)); }
   if (q) { w.push('(company LIKE ? OR contact_name LIKE ? OR email LIKE ? OR domain LIKE ?)'); a.push(...Array(4).fill(`%${q}%`)); }
-  const rows = all(`SELECT * FROM leads WHERE ${w.join(' AND ')} ORDER BY score DESC, updated_at DESC LIMIT ?`, ...a, Math.min(Number(limit) || 300, 1000));
+  const rows = all(`SELECT * FROM leads WHERE ${w.join(' AND ')} ORDER BY score DESC, id ASC LIMIT ?`, ...a, Math.min(Number(limit) || 300, 1000));
   return rows.map((l) => ({ ...l, tier: tier(l.score), signal: get('SELECT text, kind FROM signals WHERE lead_id=? ORDER BY detected_at DESC LIMIT 1', l.id) || null }));
 }
 
@@ -33,7 +33,7 @@ export function leadDetail(u, id) {
 }
 
 export async function createLead(u, input) {
-  const r = upsertLead(input, u.id, input.source || 'manual');
+  const r = upsertLead(input, u.id, input.source || 'manual', { allowCrossOwner: u.role === 'admin' });
   if (r.error) throw Object.assign(new Error(r.error), { status: 400 });
   if (input.signal) addSignal(r.id, { kind: input.signal_kind || 'manual', text: input.signal, url: input.signal_url || null });
   const score = await scoreLead(r.id, { useLlm: false });
@@ -58,12 +58,14 @@ export function patchLead(u, id, body) {
 
 export function deleteLead(u, id) {
   const l = mustLead(u, id);
-  for (const t of ['signals', 'enrollments', 'messages', 'activity']) run(`DELETE FROM ${t} WHERE lead_id=?`, l.id);
-  run('DELETE FROM leads WHERE id=?', l.id);
+  tx(() => {
+    for (const t of ['signals', 'enrollments', 'messages', 'activity']) run(`DELETE FROM ${t} WHERE lead_id=?`, l.id);
+    run('DELETE FROM leads WHERE id=?', l.id);
+  });
 }
 
 export async function importLeads(u, csv) {
-  const r = importCsv(csv, u.id, addSignal);
+  const r = importCsv(csv, u.id, addSignal, { allowCrossOwner: u.role === 'admin' });
   for (const id of r.ids) await scoreLead(id, { useLlm: false });
   return r;
 }
@@ -82,7 +84,11 @@ export const stats = (u) => {
   const ma = u.role === 'admin' ? [] : [u.id];
   const since = now() - 30 * 86400000;
   const sent = get(`SELECT count(*) n FROM messages WHERE direction='out' AND at>=? ${mine}`, since, ...ma).n;
-  const replies = get(`SELECT count(DISTINCT lead_id) n FROM messages WHERE direction='in' AND at>=? ${mine}`, since, ...ma).n;
+  // Cohort: replied leads must be among those contacted in the same window and mailbox.
+  const replies = get(`SELECT count(DISTINCT lead_id) n FROM messages
+    WHERE direction='out' AND at>=? ${mine} AND EXISTS(SELECT 1 FROM messages reply
+      WHERE reply.lead_id=messages.lead_id AND reply.mailbox_id=messages.mailbox_id
+        AND reply.direction='in' AND reply.at>=messages.at)`, since, ...ma).n;
   const contacted = get(`SELECT count(DISTINCT lead_id) n FROM messages WHERE direction='out' AND at>=? ${mine}`, since, ...ma).n;
   return { leadsByStage, total: Object.values(leadsByStage).reduce((a, b) => a + b, 0), sent30d: sent, replied30d: replies,
     replyRate: contacted ? Math.round((replies / contacted) * 1000) / 10 : null,

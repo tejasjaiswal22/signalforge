@@ -59,7 +59,7 @@ async function authScreen() {
 }
 
 function shell() {
-  const nav = [['dashboard', 'Dashboard'], ['leads', 'Leads'], ['discover', 'Discover'], ['queue', 'Queue'], ['sequences', 'Sequences'], ['activity', 'Activity'], ['settings', 'Settings']];
+  const nav = [['dashboard', 'Dashboard'], ['leads', 'Leads'], ['accounts', 'Accounts'], ['deals', 'Deals'], ['discover', 'Discover'], ['queue', 'Queue'], ['sequences', 'Sequences'], ['activity', 'Activity'], ['settings', 'Settings']];
   $('#app').replaceChildren(h('div', { class: 'shell' },
     h('aside', { class: 'side' }, h('div', { class: 'brand' }, h('i', null, svgLogo()), 'SignalForge'),
       h('nav', { class: 'nav' }, nav.map(([k, l]) => h('a', { href: `#/${k}`, 'data-k': k }, l, k === 'queue' ? h('span', { class: 'badge', id: 'qbadge', hidden: true }) : null))),
@@ -69,7 +69,7 @@ function shell() {
   api('GET', '/api/stats').then((s) => { const b = $('#qbadge'); if (b && s.queueDue) { b.textContent = s.queueDue; b.hidden = false; } }).catch(() => {});
 }
 
-const views = { dashboard, leads, discover, queue, sequences, activity, settings };
+const views = { dashboard, leads, accounts, deals, discover, queue, sequences, activity, settings };
 function route() {
   const [, k = 'dashboard', qs] = location.hash.match(/^#\/([a-z]+)(?:\?(.*))?/) || [];
   document.querySelectorAll('.nav a').forEach((a) => a.classList.toggle('on', a.dataset.k === k));
@@ -91,7 +91,7 @@ async function dashboard(m) {
       h('div', { class: 'card' }, h('h2', null, 'Pipeline'), STAGES.map((k) => h('div', { style: 'margin-bottom:10px' }, h('div', { class: 'row small' }, h('span', { class: 'grow' }, k), h('b', null, s.leadsByStage[k])), h('div', { class: 'bar' }, h('i', { style: `width:${(s.leadsByStage[k] / max) * 100}%` }))))),
       h('div', { class: 'card' }, h('h2', null, 'Recent activity'), act.length ? feed(act.slice(0, 12)) : h('div', { class: 'muted' }, 'Nothing yet.'))));
 }
-const feed = (rows) => h('div', { class: 'tl' }, rows.map((a) => h('div', null, h('div', null, a.company ? h('b', null, `${a.company}: `) : null, a.text), h('div', { class: 'muted small' }, `${a.kind} · ${ago(a.at)}`))));
+const feed = (rows) => h('div', { class: 'tl' }, rows.map((a) => h('div', null, h('div', null, a.company ? h('b', null, `${a.company}: `) : null, a.text), h('div', { class: 'muted small' }, `${a.kind}${a.actor ? ` · ${a.actor}` : ''} · ${ago(a.at)}`))));
 
 // ---------------- leads ----------------
 async function leads(m) {
@@ -157,6 +157,7 @@ async function leadDrawer(id, done) {
         h('button', { class: 'btn sm', onclick: (e) => run(e.target, async () => { const r = await api('POST', `/api/leads/${id}/hiring`); render(); done(); return r; }, (r) => (r.openRoles ? `${r.openRoles} open roles, ${r.added} new hiring signals` : 'No public job board found for this company')) }, 'Check hiring'),
         h('button', { class: 'btn sm', onclick: (e) => run(e.target, async () => { const r = await api('POST', `/api/leads/${id}/enrich`); render(); done(); return r; }, (r) => (r.matched ? `Found ${r.email || 'profile'} (${r.email_status})` : 'No match found')) }, 'Find email (Apollo)'),
         h('button', { class: 'btn sm', onclick: (e) => run(e.target, async () => api('POST', `/api/leads/${id}/mx`), (r) => (r.ok ? `Domain can receive mail (${r.reason})` : `Problem: ${r.reason}`)) }, 'Check domain')),
+      h('div', { class: 'row' }, h('button', { class: 'btn pri', type: 'button', onclick: (e) => run(e.currentTarget, async () => { await dealForm({ lead: l }); close(); }) }, 'Create / hand off deal')),
       h('h3', null, 'Details'),
       h('div', { class: 'two' }, inp('company', 'Company'), inp('domain', 'Website')), h('div', { class: 'two' }, inp('contact_name', 'Contact'), inp('title', 'Title')),
       h('div', { class: 'two' }, inp('email', 'Email'), field('Email status', (f.email_status = h('select', null, ['unknown', 'verified', 'risky', 'invalid'].map((x) => h('option', { value: x, selected: x === l.email_status }, x)))))),
@@ -165,7 +166,7 @@ async function leadDrawer(id, done) {
       h('div', { class: 'row' }, h('button', { class: 'btn pri', onclick: (e) => run(e.target, async () => { const b = Object.fromEntries(Object.entries(f).map(([k, v]) => [k, v.value])); if (b.stage === l.stage) delete b.stage; await api('PATCH', `/api/leads/${id}`, b); render(); done(); }, 'Saved') }, 'Save'),
         h('button', { class: 'btn bad', onclick: async () => { if (confirm('Delete this lead and its history?')) { await run(null, () => api('DELETE', `/api/leads/${id}`)); close(); done(); } } }, 'Delete')),
       h('h3', null, 'Buying signals'),
-      l.signals.length ? l.signals.map((s) => h('div', { style: 'margin-bottom:6px' }, pill(s.kind), ' ', s.url ? h('a', { href: s.url, target: '_blank', rel: 'noopener noreferrer' }, s.text) : s.text, h('span', { class: 'muted small' }, ` · ${ago(s.detected_at)}`))) : h('div', { class: 'muted' }, 'None yet. A lead with no signal scores low and cannot fill a signal-based email.'),
+      l.signals.length ? l.signals.map(signalLine) : h('div', { class: 'muted' }, 'None yet. A lead with no signal scores low and cannot fill a signal-based email.'),
       h('div', { class: 'row', style: 'margin-top:8px' }, kind, h('div', { class: 'grow' }, sig), h('button', { class: 'btn', onclick: (e) => run(e.target, async () => { await api('POST', `/api/leads/${id}/signals`, { kind: kind.value, text: sig.value }); render(); done(); }, 'Signal added') }, 'Add')),
       h('h3', null, 'Sequence'),
       l.enrollments.map((e) => h('div', { class: 'row small' }, pill(e.status, e.status === 'active' ? 'ok' : ''), `${e.sequence_name}, step ${Math.min(e.step + 1, 99)}`)),
@@ -176,6 +177,182 @@ async function leadDrawer(id, done) {
       h('h3', null, 'Timeline'), feed(l.activity.map((a) => ({ ...a }))));
   }
   await render().catch((e) => body.append(h('div', { class: 'notice err' }, e.message)));
+}
+
+// ---------------- accounts + deals ----------------
+
+const DEAL_STAGES = ['qualified', 'discovery', 'proposal', 'won', 'lost'];
+const stageName = (stage) => stage ? stage[0].toUpperCase() + stage.slice(1) : 'Unknown';
+const dealLink = (d) => `#/deals?id=${encodeURIComponent(d.id)}`;
+const accountLink = (id) => `#/accounts?id=${encodeURIComponent(id)}`;
+const dateValue = (v) => typeof v === 'number' && Number.isFinite(v)
+  ? new Date(v).toISOString().slice(0, 10) : String(v || '').slice(0, 10);
+const money = (d) => {
+  if (d.amount == null || d.amount === '') return null;
+  try { return new Intl.NumberFormat(undefined, { style: 'currency', currency: d.currency || 'USD' }).format(d.amount); }
+  catch { return `${d.currency || ''} ${d.amount}`.trim(); }
+};
+function safeWebUrl(value) {
+  try { const u = new URL(value); return ['http:', 'https:'].includes(u.protocol) ? u.href : null; }
+  catch { return null; }
+}
+function signalLine(s) {
+  const url = safeWebUrl(s.url);
+  return h('div', { class: 'crm-signal' }, pill(s.kind || 'signal'), ' ',
+    url ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, s.text) : s.text,
+    s.detected_at && h('div', { class: 'muted small' }, ago(s.detected_at)));
+}
+function selectValue(options, selected) {
+  const el = h('select', null, options.map(([v, label]) => h('option', { value: v }, label)));
+  el.value = String(selected ?? '');
+  return el;
+}
+function dealCard(d) {
+  return h('article', { class: 'crm-deal' },
+    h('a', { class: 'crm-link', href: dealLink(d) }, d.title),
+    h('div', { class: 'small muted' }, d.account_name || 'Account'),
+    h('div', { class: 'small' }, [d.owner_name || 'Unassigned', money(d)].filter(Boolean).join(' · ')),
+    d.next_step && h('div', { class: 'crm-next small' }, d.next_step, d.next_step_due && ` · Due ${dateValue(d.next_step_due)}`));
+}
+async function deals(m, qs) {
+  const id = qs.get('id');
+  if (id) {
+    const d = await api('GET', `/api/deals/${encodeURIComponent(id)}`);
+    const section = h('div', { class: 'crm-detail grid' });
+    put(m, head(d.title, 'Deal details and handoff history', h('a', { class: 'btn', href: '#/deals' }, 'Back to deals')), section);
+    put(section, h('div', { class: 'card' }, h('div', { class: 'row' }, pill(stageName(d.stage), d.stage === 'won' ? 'ok' : d.stage === 'lost' ? 'err' : ''),
+      d.account_id ? h('a', { class: 'crm-link', href: accountLink(d.account_id) }, d.account_name || 'View account') : d.account_name),
+    h('p', { class: 'small muted' }, [d.owner_name || 'Unassigned', money(d), dateValue(d.expected_close_date) && `Expected close ${dateValue(d.expected_close_date)}`].filter(Boolean).join(' · ')),
+    h('h3', null, 'Next step'), h('p', null, d.next_step || 'No next step yet'),
+    d.next_step_due && h('p', { class: 'small muted' }, `Due ${dateValue(d.next_step_due)}`),
+    d.can_edit !== false && h('button', { class: 'btn pri', onclick: (e) => run(e.currentTarget, () => dealForm({ deal: d })) }, 'Update deal')),
+    h('div', { class: 'card' }, h('h2', null, 'Handoff context'),
+      d.source_lead && h('p', null, [d.source_lead.contact_name, d.source_lead.email].filter(Boolean).join(' · ')),
+      d.source_signal ? signalLine(d.source_signal) : h('p', { class: 'muted' }, 'No original signal recorded.'),
+      ...(d.messages || []).map((x) => h('div', { class: 'crm-signal' }, h('b', null, `${x.direction === 'in' ? 'Reply' : 'Sent'}: ${x.subject || '(No subject)'}`), h('div', { class: 'small' }, x.snippet), h('div', { class: 'muted small' }, ago(x.at))))),
+    h('div', { class: 'card' }, h('h2', null, 'Activity'), d.activity?.length ? feed(d.activity) : h('p', { class: 'muted' }, 'No updates yet.')));
+    return;
+  }
+  const rows = await api('GET', '/api/deals');
+  const board = h('div', { class: 'crm-board' });
+  const owner = selectValue([['all', 'All visible deals'], ['mine', 'My deals']], qs.get('owner') === 'mine' ? 'mine' : 'all');
+  owner.setAttribute('aria-label', 'Filter deals by owner');
+  owner.addEventListener('change', () => { location.hash = owner.value === 'mine' ? '#/deals?owner=mine' : '#/deals'; });
+  put(m, head('Deals', 'Track qualified opportunities through to win or loss.', owner));
+  const visible = rows.filter((d) => owner.value === 'all' || String(d.owner_id) === String(S.user.id));
+  if (!visible.length) put(m, h('div', { class: 'card empty' }, h('b', null, 'No deals in this view'),
+    'Open a qualified lead and choose Create / hand off deal.', h('div', null, h('a', { class: 'crm-link', href: '#/leads' }, 'Go to leads'))));
+  else {
+    for (const stage of DEAL_STAGES) {
+      const items = visible.filter((d) => d.stage === stage);
+      put(board, h('section', { class: 'crm-column', 'aria-label': stageName(stage) },
+        h('div', { class: 'row crm-column-title' }, h('h2', { class: 'grow' }, stageName(stage)), pill(items.length)),
+        items.length ? items.map(dealCard) : h('p', { class: 'small muted' }, 'No deals')));
+    }
+    put(m, board);
+  }
+  if (owner.value === 'all' && rows.length) {
+    const summary = h('details', { class: 'card', style: 'margin-top:14px' }, h('summary', null, 'Outcomes by buying signal'));
+    put(m, summary);
+    summary.addEventListener('toggle', async () => {
+      if (!summary.open || summary.dataset.loaded) return;
+      summary.dataset.loaded = 'true';
+      try {
+        const results = await api('GET', '/api/deals/insights');
+        put(summary, h('p', { class: 'small muted' }, 'Visible deals, grouped by the signal recorded at handoff.'),
+          ...results.map((g) => h('p', null, h('b', null, stageName(g.kind)), ' · ',
+            `${g.open} open · ${g.won} won · ${g.lost} lost`,
+            g.won_value.length ? ' · Won value: ' + g.won_value.map((v) => money(v)).join(' + ') : '')));
+      } catch (e) {
+        delete summary.dataset.loaded;
+        toast(e.message, true);
+      }
+    });
+  }
+}
+async function dealForm({ lead, deal }) {
+  const team = await api('GET', '/api/team');
+  const defaults = deal || {};
+  const form = h('form', { class: 'crm-form' });
+  const owner = selectValue(team.map((u) => [String(u.id), u.name && u.email ? `${u.name} (${u.email})` : u.name || u.email || `User ${u.id}`]), defaults.owner_id ?? S.user.id);
+  owner.required = true;
+  const stage = selectValue(DEAL_STAGES.map((s) => [s, stageName(s)]), defaults.stage || 'qualified');
+  const title = h('input', { required: true, maxlength: 160, value: defaults.title || (lead && (lead.company || lead.domain || lead.contact_name)) || '' });
+  const amount = h('input', { type: 'number', min: 0, step: '0.01', value: defaults.amount ?? '' });
+  const currency = h('input', { required: true, pattern: '[A-Za-z]{3}', maxlength: 3, value: defaults.currency || 'USD', placeholder: 'USD' });
+  const closeDate = h('input', { type: 'date', value: dateValue(defaults.expected_close_date) });
+  const next = h('textarea', { rows: 3, maxlength: 500, value: defaults.next_step || '', placeholder: 'e.g. Confirm the discovery call' });
+  const due = h('input', { type: 'date', value: dateValue(defaults.next_step_due) });
+  const setNextRequired = () => { next.required = !['won', 'lost'].includes(stage.value); };
+  setNextRequired();
+  stage.addEventListener('change', setNextRequired);
+  const label = (caption, el) => h('label', { class: 'crm-field' }, caption, el);
+  const submit = h('button', { class: 'btn pri', type: 'submit' }, deal ? 'Save deal' : 'Create deal');
+  put(form, h('p', { class: 'muted' }, deal ? 'Update the owner, next step, or stage.' : 'Assign an owner and capture the next step. Any active sequence for this lead stops at handoff. The original lead and buying signal stay linked.'),
+    label('Deal title', title), h('div', { class: 'two' }, label('Owner', owner), deal && label('Stage', stage)),
+    h('div', { class: 'two' }, label('Value', amount), label('Currency (3-letter code)', currency)), label('Expected close', closeDate),
+    label('Next step', next), label('Next step due', due), submit);
+  const close = modal(deal ? 'Update deal' : 'Create / hand off deal', form, true);
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    run(submit, async () => {
+      const nextDeal = {
+        title: title.value.trim(), owner_id: Number(owner.value), amount: amount.value === '' ? null : Number(amount.value),
+        currency: currency.value.trim().toUpperCase(), expected_close_date: closeDate.value || null,
+        next_step: next.value.trim(), next_step_due: due.value || null
+      };
+      if (!nextDeal.title) throw new Error('Enter a deal title.');
+      if (deal) {
+        nextDeal.stage = stage.value;
+        await api('PATCH', `/api/deals/${encodeURIComponent(deal.id)}`, nextDeal);
+      } else {
+        await api('POST', '/api/deals', { ...nextDeal, lead_id: lead.id });
+      }
+      close();
+      if (!deal || (S.user.role !== 'admin' && String(nextDeal.owner_id) !== String(S.user.id))) location.hash = '#/deals';
+      else route();
+    }, deal ? 'Deal updated' : 'Deal created and assigned');
+  });
+  title.focus();
+}
+
+async function accounts(m, qs) {
+  const id = qs.get('id');
+  if (id) {
+    const a = await api('GET', `/api/accounts/${encodeURIComponent(id)}`);
+    const contacts = a.contacts || [], signals = a.signals || [], opportunities = a.deals || [];
+    put(m, head(a.name || a.domain || 'Account', a.domain || 'Company profile', h('a', { class: 'btn', href: '#/accounts' }, 'Back to accounts')),
+      h('div', { class: 'crm-detail grid' },
+        h('div', { class: 'card' }, h('h2', null, 'Contacts'),
+          contacts.length ? contacts.map((c) => h('div', { class: 'crm-signal' },
+            c.lead_id ? h('button', { type: 'button', class: 'btn sm', onclick: () => leadDrawer(c.lead_id, () => route()) }, c.name || c.email || 'View lead') : h('b', null, c.name || c.email || 'Unnamed contact'),
+            h('div', { class: 'small muted' }, [c.title, c.email && c.email !== c.name && c.email].filter(Boolean).join(' · ')))) : h('p', { class: 'muted' }, 'No contacts yet.')),
+        h('div', { class: 'card' }, h('h2', null, 'Buying signals'), signals.length ? signals.map(signalLine) : h('p', { class: 'muted' }, 'No signals yet.')),
+        h('div', { class: 'card' }, h('h2', null, 'Deals'), opportunities.length ? opportunities.map((d) => dealCard({ ...d, account_name: a.name || a.domain })) : h('p', { class: 'muted' }, 'No deals yet.')),
+        h('div', { class: 'card' }, h('h2', null, 'Recent activity'), a.activity?.length ? feed(a.activity) : h('p', { class: 'muted' }, 'No activity yet.'))));
+    return;
+  }
+  const query = h('input', { type: 'search', placeholder: 'Search by company or domain', 'aria-label': 'Search accounts' });
+  const result = h('div', { 'aria-live': 'polite' });
+  put(m, head('Accounts', 'See a company’s contacts, buying signals, and deals in one place.', query), result);
+  let request = 0, timer;
+  const load = async () => {
+    const current = ++request;
+    try {
+      const rows = await api('GET', `/api/accounts?q=${encodeURIComponent(query.value.trim())}`);
+      if (current !== request) return;
+      if (!rows.length) return fill(result, h('div', { class: 'card empty' }, h('b', null, 'No accounts found'), 'Accounts appear when you add or import leads.'));
+      fill(result, h('div', { class: 'card tbl' }, h('table', null,
+        h('thead', null, h('tr', null, ['Account', 'Domain', 'Contacts', 'Deals'].map((label) => h('th', { scope: 'col' }, label)))),
+        h('tbody', null, rows.map((a) => h('tr', null,
+          h('td', null, h('a', { class: 'crm-link', href: accountLink(a.id) }, a.name || a.domain || 'Unnamed account')),
+          h('td', null, a.domain || 'Not set'), h('td', null, a.contact_count ?? 0), h('td', null, a.deal_count ?? 0)))))));
+    } catch (e) {
+      if (current === request) fill(result, h('p', { class: 'notice err' }, e.message));
+    }
+  };
+  query.addEventListener('input', () => { ++request; clearTimeout(timer); timer = setTimeout(load, 200); });
+  await load();
 }
 
 // ---------------- discover ----------------
@@ -208,7 +385,7 @@ async function queue(m) {
       it.channel === 'email' ? h('div', null, h('div', { class: 'small' }, h('b', null, 'Subject: '), it.subject), h('div', { class: 'mail', style: 'margin-top:6px' }, it.text)) : h('div', { class: 'mail' }, it.text),
       it.ready ? null : h('div', { class: 'notice', style: 'margin-top:10px' }, `Blocked: ${it.blocker}`),
       h('div', { class: 'row', style: 'margin-top:12px' },
-        h('button', { class: 'btn pri', disabled: !it.ready, onclick: (e) => run(e.target, async () => { const r = await api('POST', `/api/queue/${it.enrollmentId}/send`); el.remove(); return r; }, (r) => (r.sent ? `Sent to ${r.to}` : 'Marked done')) }, it.channel === 'email' ? 'Send now' : 'Mark done'),
+        h('button', { class: 'btn pri', disabled: !it.ready, onclick: (e) => run(e.target, async () => { const r = await api('POST', `/api/queue/${it.enrollmentId}/send`, { step: it.step }); el.remove(); return r; }, (r) => (r.sent ? `Sent to ${r.to}` : 'Marked done')) }, it.channel === 'email' ? 'Send now' : 'Mark done'),
         h('button', { class: 'btn', onclick: (e) => run(e.target, async () => { await api('POST', `/api/queue/${it.enrollmentId}/skip`); el.remove(); }, 'Skipped') }, 'Skip step'),
         h('button', { class: 'btn bad', onclick: (e) => run(e.target, async () => { await api('POST', `/api/queue/${it.enrollmentId}/stop`); el.remove(); }, 'Sequence stopped') }, 'Stop sequence'),
         h('button', { class: 'btn sm', onclick: () => leadDrawer(it.lead.id, () => {}) }, 'Open lead')));
