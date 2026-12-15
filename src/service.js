@@ -1,0 +1,105 @@
+import { all, get, run, now, logActivity, getSetting } from './db.js';
+import { upsertLead, setStage, importCsv, checkMx, STAGES } from './leads.js';
+import { scoreLead, tier } from './scoring.js';
+import { addSignal, detectHiring, discover, listSignals } from './signals.js';
+import { enrichLead } from './enrich.js';
+import { enroll, dueQueue, sendStep, skipStep } from './sequences.js';
+import { cfg } from './config.js';
+
+export const scope = (u) => (u.role === 'admin' ? { sql: '1=1', args: [] } : { sql: '(owner_id=? OR owner_id IS NULL)', args: [u.id] });
+
+export function canSee(u, lead) { return u.role === 'admin' || lead.owner_id == null || lead.owner_id === u.id; }
+export function mustLead(u, id) {
+  const l = get('SELECT * FROM leads WHERE id=?', Number(id));
+  if (!l || !canSee(u, l)) throw Object.assign(new Error('Lead not found'), { status: 404 });
+  return l;
+}
+
+export function listLeads(u, { stage, q, minScore, limit = 300 } = {}) {
+  const s = scope(u); const w = [s.sql]; const a = [...s.args];
+  if (stage) { w.push('stage=?'); a.push(stage); }
+  if (minScore) { w.push('score>=?'); a.push(Number(minScore)); }
+  if (q) { w.push('(company LIKE ? OR contact_name LIKE ? OR email LIKE ? OR domain LIKE ?)'); a.push(...Array(4).fill(`%${q}%`)); }
+  const rows = all(`SELECT * FROM leads WHERE ${w.join(' AND ')} ORDER BY score DESC, updated_at DESC LIMIT ?`, ...a, Math.min(Number(limit) || 300, 1000));
+  return rows.map((l) => ({ ...l, tier: tier(l.score), signal: get('SELECT text, kind FROM signals WHERE lead_id=? ORDER BY detected_at DESC LIMIT 1', l.id) || null }));
+}
+
+export function leadDetail(u, id) {
+  const l = mustLead(u, id);
+  return { ...l, tier: tier(l.score), score_reasons: l.score_reasons ? JSON.parse(l.score_reasons) : [], signals: listSignals(l.id),
+    messages: all('SELECT id,direction,subject,snippet,at FROM messages WHERE lead_id=? ORDER BY at DESC LIMIT 50', l.id),
+    enrollments: all('SELECT e.*, s.name sequence_name FROM enrollments e JOIN sequences s ON s.id=e.sequence_id WHERE lead_id=?', l.id),
+    activity: all('SELECT kind,text,at FROM activity WHERE lead_id=? ORDER BY at DESC LIMIT 30', l.id) };
+}
+
+export async function createLead(u, input) {
+  const r = upsertLead(input, u.id, input.source || 'manual');
+  if (r.error) throw Object.assign(new Error(r.error), { status: 400 });
+  if (input.signal) addSignal(r.id, { kind: input.signal_kind || 'manual', text: input.signal, url: input.signal_url || null });
+  const score = await scoreLead(r.id, { useLlm: false });
+  return { ...r, ...score };
+}
+
+const EDITABLE = ['company', 'domain', 'industry', 'size', 'country', 'contact_name', 'first_name', 'title', 'email', 'email_status', 'linkedin', 'phone', 'notes', 'owner_id'];
+export function patchLead(u, id, body) {
+  const l = mustLead(u, id);
+  const sets = []; const vals = [];
+  for (const k of EDITABLE) if (k in body) {
+    if (k === 'owner_id' && u.role !== 'admin') continue;
+    if (k === 'email_status' && !['unknown', 'verified', 'risky', 'invalid'].includes(body[k])) continue;
+    if (k === 'email') body[k] = body[k] ? String(body[k]).trim().toLowerCase() : null;
+    sets.push(`${k}=?`); vals.push(body[k] === '' ? null : body[k]);
+  }
+  if (body.email && body.email !== l.email && !('email_status' in body)) { sets.push('email_status=?'); vals.push('unknown'); }
+  if (sets.length) run(`UPDATE leads SET ${sets.join(',')}, updated_at=? WHERE id=?`, ...vals, now(), l.id);
+  if (body.stage) setStage(l.id, body.stage, u.id);
+  return get('SELECT * FROM leads WHERE id=?', l.id);
+}
+
+export function deleteLead(u, id) {
+  const l = mustLead(u, id);
+  for (const t of ['signals', 'enrollments', 'messages', 'activity']) run(`DELETE FROM ${t} WHERE lead_id=?`, l.id);
+  run('DELETE FROM leads WHERE id=?', l.id);
+}
+
+export async function importLeads(u, csv) {
+  const r = importCsv(csv, u.id, addSignal);
+  for (const id of r.ids) await scoreLead(id, { useLlm: false });
+  return r;
+}
+
+export async function rescoreAll(u, { useLlm = false } = {}) {
+  let n = 0;
+  for (const l of all(`SELECT id FROM leads WHERE ${scope(u).sql}`, ...scope(u).args)) { await scoreLead(l.id, { useLlm }); n++; }
+  return { rescored: n };
+}
+
+export const stats = (u) => {
+  const s = scope(u);
+  const leadsByStage = Object.fromEntries(STAGES.map((st) => [st, 0]));
+  for (const r of all(`SELECT stage, count(*) n FROM leads WHERE ${s.sql} GROUP BY stage`, ...s.args)) leadsByStage[r.stage] = r.n;
+  const mine = u.role === 'admin' ? '' : 'AND mailbox_id IN (SELECT id FROM mailboxes WHERE user_id=?)';
+  const ma = u.role === 'admin' ? [] : [u.id];
+  const since = now() - 30 * 86400000;
+  const sent = get(`SELECT count(*) n FROM messages WHERE direction='out' AND at>=? ${mine}`, since, ...ma).n;
+  const replies = get(`SELECT count(DISTINCT lead_id) n FROM messages WHERE direction='in' AND at>=? ${mine}`, since, ...ma).n;
+  const contacted = get(`SELECT count(DISTINCT lead_id) n FROM messages WHERE direction='out' AND at>=? ${mine}`, since, ...ma).n;
+  return { leadsByStage, total: Object.values(leadsByStage).reduce((a, b) => a + b, 0), sent30d: sent, replied30d: replies,
+    replyRate: contacted ? Math.round((replies / contacted) * 1000) / 10 : null,
+    tierA: get(`SELECT count(*) n FROM leads WHERE score>=75 AND ${s.sql}`, ...s.args).n,
+    queueDue: dueQueue(u).length };
+};
+
+export function setupStatus(u) {
+  const c = cfg();
+  const mbs = all(u.role === 'admin' ? 'SELECT id,provider,email,status FROM mailboxes' : 'SELECT id,provider,email,status FROM mailboxes WHERE user_id=?', ...(u.role === 'admin' ? [] : [u.id]));
+  return {
+    mailboxes: mbs,
+    providers: { gmail: !!(c.google.id && c.google.secret), outlook: !!(c.ms.id && c.ms.secret), smtp_imap: true },
+    intelligence: { ai_fit: !!c.anthropic.key, exa_discovery: !!c.exa.key, apollo_enrichment: !!c.apollo.key, hn_discovery: true, job_board_hiring_signals: true },
+    sending: getSetting('sending'), icp: getSetting('icp'),
+    next: [!mbs.length && 'Connect a mailbox (Gmail, Outlook or SMTP/IMAP)', !get('SELECT 1 x FROM leads') && 'Import leads or add one', 'Add a buying signal to each lead before sending'].filter(Boolean),
+  };
+}
+
+export { addSignal, detectHiring, discover, enrichLead, enroll, dueQueue, sendStep, skipStep, scoreLead, checkMx, logActivity };

@@ -1,0 +1,16 @@
+{
+  "name": "signalforge",
+  "version": "1.0.0",
+  "description": "Open-source signal-based outbound engine: find buyers with a real buying signal, score fit, enrich, and run email sequences from your own Gmail, Outlook or SMTP mailbox.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "start": "node --no-warnings src/server.js",
+    "dev": "node --no-warnings --watch src/server.js",
+    "test": "node --no-warnings --test test/*.test.js",
+    "seed": "node --no-warnings scripts/seed.js"
+  }
+}

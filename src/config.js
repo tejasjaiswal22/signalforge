@@ -1,0 +1,45 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+// Read lazily so tests can change env between runs.
+export function cfg() {
+  const e = process.env;
+  const port = Number(e.PORT || 3000);
+  const dataDir = path.resolve(e.DATA_DIR || 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  let secret = e.APP_SECRET;
+  if (!secret || secret.startsWith('change-me')) {
+    const f = path.join(dataDir, 'secret.key');
+    if (!fs.existsSync(f)) fs.writeFileSync(f, crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
+    secret = fs.readFileSync(f, 'utf8').trim();
+  }
+  return {
+    port,
+    baseUrl: (e.BASE_URL || `http://localhost:${port}`).replace(/\/$/, ''),
+    dataDir,
+    secret,
+    google: {
+      id: e.GOOGLE_CLIENT_ID, secret: e.GOOGLE_CLIENT_SECRET,
+      authUrl: e.GOOGLE_AUTH_URL || 'https://accounts.google.com/o/oauth2/v2/auth',
+      tokenUrl: e.GOOGLE_TOKEN_URL || 'https://oauth2.googleapis.com/token',
+      api: e.GMAIL_API || 'https://gmail.googleapis.com/gmail/v1/users/me',
+      userinfo: e.GOOGLE_USERINFO || 'https://openidconnect.googleapis.com/v1/userinfo',
+    },
+    ms: {
+      id: e.MS_CLIENT_ID, secret: e.MS_CLIENT_SECRET, tenant: e.MS_TENANT || 'common',
+      authBase: e.MS_AUTH_BASE || 'https://login.microsoftonline.com',
+      api: e.GRAPH_API || 'https://graph.microsoft.com/v1.0',
+    },
+    anthropic: { key: e.ANTHROPIC_API_KEY, model: e.ANTHROPIC_MODEL || 'claude-sonnet-5-5', url: e.ANTHROPIC_URL || 'https://api.anthropic.com/v1/messages' },
+    exa: { key: e.EXA_API_KEY, url: e.EXA_URL || 'https://api.exa.ai/search' },
+    apollo: { key: e.APOLLO_API_KEY, url: e.APOLLO_URL || 'https://api.apollo.io/api/v1/people/match' },
+    hnUrl: e.HN_URL || 'https://hn.algolia.com/api/v1/search_by_date',
+    atsBase: {
+      greenhouse: e.GREENHOUSE_URL || 'https://boards-api.greenhouse.io/v1/boards',
+      lever: e.LEVER_URL || 'https://api.lever.co/v0/postings',
+      ashby: e.ASHBY_URL || 'https://api.ashbyhq.com/posting-api/job-board',
+    },
+    schedulerMs: Number(e.SCHEDULER_MS || 60000),
+  };
+}

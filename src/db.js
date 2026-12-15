@@ -1,0 +1,86 @@
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { cfg } from './config.js';
+
+let db;
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS users(
+  id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT, pass_hash TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'rep', created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions(
+  token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS api_keys(
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, key_hash TEXT UNIQUE NOT NULL, label TEXT, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS mailboxes(
+  id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, provider TEXT NOT NULL, email TEXT NOT NULL,
+  secret_enc TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', daily_limit INTEGER NOT NULL DEFAULT 30,
+  last_sync INTEGER, last_error TEXT, created_at INTEGER NOT NULL, UNIQUE(user_id, email));
+CREATE TABLE IF NOT EXISTS leads(
+  id INTEGER PRIMARY KEY, owner_id INTEGER, company TEXT, domain TEXT, industry TEXT, size INTEGER, country TEXT,
+  contact_name TEXT, first_name TEXT, title TEXT, email TEXT, email_status TEXT NOT NULL DEFAULT 'unknown',
+  linkedin TEXT, phone TEXT, stage TEXT NOT NULL DEFAULT 'new', score INTEGER NOT NULL DEFAULT 0,
+  score_reasons TEXT, fit_reason TEXT, source TEXT, notes TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS leads_email ON leads(email);
+CREATE INDEX IF NOT EXISTS leads_domain ON leads(domain);
+CREATE TABLE IF NOT EXISTS signals(
+  id INTEGER PRIMARY KEY, lead_id INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, url TEXT,
+  detected_at INTEGER NOT NULL, created_at INTEGER NOT NULL, UNIQUE(lead_id, kind, text));
+CREATE TABLE IF NOT EXISTS sequences(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, steps TEXT NOT NULL, created_by INTEGER, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS enrollments(
+  id INTEGER PRIMARY KEY, lead_id INTEGER NOT NULL, sequence_id INTEGER NOT NULL, mailbox_id INTEGER,
+  step INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', next_at INTEGER NOT NULL,
+  thread_id TEXT, last_provider_id TEXT, root_subject TEXT, created_at INTEGER NOT NULL, UNIQUE(lead_id, sequence_id));
+CREATE TABLE IF NOT EXISTS messages(
+  id INTEGER PRIMARY KEY, lead_id INTEGER, enrollment_id INTEGER, mailbox_id INTEGER, direction TEXT NOT NULL,
+  provider_id TEXT, thread_id TEXT, rfc_id TEXT, subject TEXT, snippet TEXT, at INTEGER NOT NULL,
+  UNIQUE(mailbox_id, provider_id));
+CREATE TABLE IF NOT EXISTS suppressions(email TEXT PRIMARY KEY, reason TEXT, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS activity(
+  id INTEGER PRIMARY KEY, lead_id INTEGER, user_id INTEGER, kind TEXT NOT NULL, text TEXT, at INTEGER NOT NULL);
+`;
+
+export function openDb(file) {
+  if (db) db.close();
+  db = new DatabaseSync(file || path.join(cfg().dataDir, 'app.db'));
+  db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+  db.exec(SCHEMA);
+  return db;
+}
+
+export const get = (sql, ...p) => db.prepare(sql).get(...p);
+export const all = (sql, ...p) => db.prepare(sql).all(...p);
+export const run = (sql, ...p) => db.prepare(sql).run(...p);
+export const now = () => Date.now();
+
+export function tx(fn) {
+  db.exec('BEGIN');
+  try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; }
+}
+
+export const DEFAULT_SETTINGS = {
+  icp: {
+    keywords: ['voice ai', 'collections', 'conversational ai', 'saas'],
+    titles: ['founder', 'ceo', 'cto', 'head of growth', 'vp sales', 'head of sales', 'gtm', 'revenue'],
+    countries: [],
+    minSize: 2, maxSize: 500,
+  },
+  sending: { autoSend: false, allowUnverified: false, tz: 'Asia/Kolkata', startHour: 9, endHour: 18, days: [1, 2, 3, 4, 5], minGapSec: 45, optOutLine: 'If this is not relevant, reply "stop" and I will not email again.' },
+  enrich: { maxPerDay: 10 },
+  sender: { name: '', signoff: '' },
+};
+
+export function getSetting(key) {
+  const row = get('SELECT value FROM settings WHERE key=?', key);
+  const def = DEFAULT_SETTINGS[key];
+  if (!row) return def;
+  try { return { ...def, ...JSON.parse(row.value) }; } catch { return def; }
+}
+export function setSetting(key, value) {
+  run('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', key, JSON.stringify(value));
+}
+export function logActivity(leadId, userId, kind, text) {
+  run('INSERT INTO activity(lead_id,user_id,kind,text,at) VALUES(?,?,?,?,?)', leadId ?? null, userId ?? null, kind, text ?? '', now());
+}
