@@ -12,5 +12,8 @@
     "dev": "node --no-warnings --watch src/server.js",
     "test": "node --no-warnings --test test/*.test.js",
     "seed": "node --no-warnings scripts/seed.js"
+  },
+  "dependencies": {
+    "libsql": "0.5.29"
   }
 }
