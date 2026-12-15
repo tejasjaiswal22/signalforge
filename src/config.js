@@ -2,21 +2,41 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
+// On Vercel, no durable state or encryption key may depend on the function filesystem.
+export function remoteDatabaseConfig(e = process.env) {
+  const validUrl = (() => {
+    try { return ['libsql:', 'https:'].includes(new URL(e.TURSO_DATABASE_URL).protocol); }
+    catch { return false; }
+  })();
+  const missing = [];
+  if (!validUrl) missing.push('TURSO_DATABASE_URL');
+  if (!e.TURSO_AUTH_TOKEN?.trim()) missing.push('TURSO_AUTH_TOKEN');
+  if (!e.APP_SECRET || e.APP_SECRET.length < 32 || e.APP_SECRET.startsWith('change-me')) missing.push('APP_SECRET');
+  if (missing.length) throw Object.assign(new Error('Configure the required project environment variables'), { code:'SF_CONFIG_MISSING', missing });
+  return { url:e.TURSO_DATABASE_URL, authToken:e.TURSO_AUTH_TOKEN };
+}
+
 // Read lazily so tests can change env between runs.
 export function cfg() {
   const e = process.env;
   const port = Number(e.PORT || 3000);
   const dataDir = path.resolve(e.DATA_DIR || 'data');
-  fs.mkdirSync(dataDir, { recursive: true });
+  const vercel = e.VERCEL === '1';
+  if (!vercel) fs.mkdirSync(dataDir, { recursive: true });
   let secret = e.APP_SECRET;
-  if (!secret || secret.startsWith('change-me')) {
+  if (!vercel && (!secret || secret.startsWith('change-me'))) {
     const f = path.join(dataDir, 'secret.key');
     if (!fs.existsSync(f)) fs.writeFileSync(f, crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
     secret = fs.readFileSync(f, 'utf8').trim();
   }
+  const host = e.VERCEL_ENV === 'preview'
+    ? e.VERCEL_URL
+    : e.VERCEL_PROJECT_PRODUCTION_URL || e.VERCEL_URL;
   return {
     port,
-    baseUrl: (e.BASE_URL || `http://localhost:${port}`).replace(/\/$/, ''),
+    vercel,
+    setupToken: e.SETUP_TOKEN,
+    baseUrl: (e.BASE_URL || (vercel && host ? `https://${host}` : `http://localhost:${port}`)).replace(/\/$/, ''),
     dataDir,
     secret,
     google: {

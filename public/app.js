@@ -39,23 +39,33 @@ const STAGES = ['new', 'sequenced', 'contacted', 'replied', 'meeting', 'won', 'l
 async function boot() {
   const app = $('#app'); app.replaceChildren();
   try { S.user = (await api('GET', '/api/me')).user; } catch { S.user = null; }
-  if (!S.user) return authScreen();
+  if (!S.user) {
+    try { await authScreen(); }
+    catch (err) { put(app, h('div', { class: 'login' }, h('h1', null, 'SignalForge'), h('div', { class: 'notice err' }, err.message),
+      h('button',{ class:'btn',onclick:boot },'Retry'))); }
+    return;
+  }
   const [status, seqs] = await Promise.all([api('GET', '/api/status'), api('GET', '/api/sequences')]);
   S.status = status; S.seqs = seqs;
   shell(); route();
 }
 async function authScreen() {
-  const { needsSetup } = await api('GET', '/api/bootstrap');
+  const { needsSetup,setupTokenRequired } = await api('GET', '/api/bootstrap');
   const email = h('input', { type: 'email', placeholder: 'you@company.com', autocomplete: 'username' });
   const pw = h('input', { type: 'password', placeholder: needsSetup ? 'At least 8 characters' : 'Password', autocomplete: needsSetup ? 'new-password' : 'current-password' });
   const name = h('input', { placeholder: 'Your name (used as sender name)' });
-  const go = async (b) => { await run(b, async () => { await api('POST', needsSetup ? '/api/auth/register' : '/api/auth/login', { email: email.value, password: pw.value, name: name.value }); boot(); }); };
+  const setup = h('input', { type:'password', placeholder:'SETUP_TOKEN from your hosting settings', autocomplete:'off' });
+  const go = async (b) => { await run(b, async () => {
+    await api('POST', needsSetup ? '/api/auth/register' : '/api/auth/login',
+      { email:email.value, password:pw.value, name:name.value, ...(setupTokenRequired ? {setupToken:setup.value} : {}) });
+    boot();
+  }); };
   const btn = h('button', { class: 'btn pri', style: 'width:100%', onclick: (e) => go(e.target) }, needsSetup ? 'Create admin account' : 'Sign in');
   pw.addEventListener('keydown', (e) => e.key === 'Enter' && go(btn));
   put($('#app'), h('div', { class: 'login' }, h('div', { class: 'brand', style: 'padding-left:0' }, h('i', null, svgLogo()), 'SignalForge'),
     h('h1', null, needsSetup ? 'Set up your workspace' : 'Welcome back'),
     h('p', { class: 'sub' }, needsSetup ? 'The first account becomes the admin. Add teammates later in Settings.' : 'Sign in to your outbound workspace.'),
-    h('div', { class: 'card' }, needsSetup && field('Name', name), field('Email', email), field('Password', pw), btn)));
+    h('div', { class: 'card' }, needsSetup && field('Name', name), field('Email', email), field('Password', pw), setupTokenRequired && field('Setup token', setup), btn)));
 }
 
 function shell() {

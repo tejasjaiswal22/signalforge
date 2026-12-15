@@ -1,9 +1,10 @@
 import http from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cfg } from './config.js';
-import { openDb, get, all, run, now, getSetting, setSetting, DEFAULT_SETTINGS } from './db.js';
+import { openDb, get, all, run, now, tx, getSetting, setSetting, DEFAULT_SETTINGS } from './db.js';
 import { hashPassword, checkPassword, sha256, token, signState, readState } from './crypto.js';
 import * as S from './service.js';
 import * as crm from './crm.js';
@@ -15,6 +16,9 @@ import { STAGES, upsertLead, validEmail } from './leads.js';
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
 const fail = (status, message) => Object.assign(new Error(message), { status });
+const sameSecret = (provided, expected) =>
+  typeof provided === 'string' && typeof expected === 'string' && expected.length > 0 &&
+  timingSafeEqual(Buffer.from(sha256(provided),'hex'),Buffer.from(sha256(expected),'hex'));
 const publicUser = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role });
 
 const routes = [];
@@ -67,13 +71,28 @@ function startSession(res, userId) {
 }
 
 // ---------------- auth ----------------
-on('GET', '/healthz', async () => ({ ok: true }), { public: true });
-on('GET', '/api/bootstrap', async () => ({ needsSetup: !get('SELECT 1 x FROM users') }), { public: true });
+on('GET', '/healthz', async () => ({ ok: get('SELECT 1 AS ok')?.ok === 1 }), { public: true });
+on('GET', '/api/bootstrap', async () => {
+  const c=cfg();
+  const needsSetup=!get('SELECT 1 x FROM users');
+  if (needsSetup && c.vercel && (!c.setupToken || c.setupToken.length < 24))
+    throw fail(503, 'First-time setup requires SETUP_TOKEN in Vercel Project Settings (24 characters or more).');
+  return { needsSetup, setupTokenRequired: needsSetup && !!c.setupToken };
+}, { public: true });
 on('POST', '/api/auth/register', async (ctx) => {
   if (get('SELECT 1 x FROM users')) throw fail(403, 'Registration is closed. Ask an admin to create your account.');
+  const c=cfg();
+  if (c.vercel && (!c.setupToken || c.setupToken.length < 24))
+    throw fail(503, 'First-time setup requires SETUP_TOKEN in Vercel Project Settings (24 characters or more).');
+  if (c.setupToken && !sameSecret(ctx.body.setupToken,c.setupToken)) throw fail(403, 'Invalid setup token');
   const { email, password, name } = ctx.body;
   if (!validEmail(email) || String(password || '').length < 8) throw fail(400, 'Valid email and a password of 8+ characters required');
-  const id = Number(run('INSERT INTO users(email,name,pass_hash,role,created_at) VALUES(?,?,?,?,?)', email.toLowerCase(), name || '', hashPassword(password), 'admin', now()).lastInsertRowid);
+  const passwordHash = hashPassword(password);
+  const id = tx(() => {
+    if (get('SELECT 1 x FROM users')) throw fail(403, 'Registration is closed. Ask an admin to create your account.');
+    return Number(run('INSERT INTO users(email,name,pass_hash,role,created_at) VALUES(?,?,?,?,?)',
+      email.toLowerCase(), name || '', passwordHash, 'admin', now()).lastInsertRowid);
+  });
   return { status: 200, headers: startSession(ctx.res, id), data: { user: publicUser(get('SELECT * FROM users WHERE id=?', id)) } };
 }, { public: true });
 on('POST', '/api/auth/login', async (ctx) => {
@@ -280,9 +299,25 @@ on('POST', '/mcp', async (ctx) => {
   return Array.isArray(ctx.body) ? out : out[0];
 }, { bearerOnly: true });
 
+// Vercel can invoke this route with a Project CRON_SECRET. No schedule is installed by default.
+on('GET', '/api/cron', async (ctx) => {
+  if (!process.env.CRON_SECRET) throw fail(404, 'Scheduled processing is not configured');
+  if (!sameSecret(ctx.req.headers.authorization, `Bearer ${process.env.CRON_SECRET}`)) throw fail(401, 'Not authorized');
+  const t = now(); const lease = token();
+  const r = run(`INSERT INTO runtime_leases(name,owner,expires_at) VALUES('mail-cron',?,?)
+    ON CONFLICT(name) DO UPDATE SET owner=excluded.owner,expires_at=excluded.expires_at
+    WHERE runtime_leases.expires_at<=?`,lease,t+120000,t);
+  if (!Number(r.changes)) return {ok:true,skipped:'already running'};
+  try {
+    const result = await sequences.tick();
+    return {ok:result.errors.length===0, synced:result.synced, sent:result.sent, errorCount:result.errors.length};
+  } finally {
+    run("DELETE FROM runtime_leases WHERE name='mail-cron' AND owner=?",lease);
+  }
+}, { public:true });
+
 // ---------------- dispatcher ----------------
-export function createApp() {
-  return http.createServer(async (req, res) => {
+export async function handleRequest(req, res) {
     const url = new URL(req.url, 'http://x');
     try {
       const route = routes.find((r) => r.method === req.method && r.re.test(url.pathname));
@@ -303,8 +338,11 @@ export function createApp() {
       }
       let body = {};
       if (['POST', 'PUT', 'PATCH'].includes(req.method)) {
-        const raw = await readBody(req);
-        if (raw) { try { body = JSON.parse(raw); } catch { throw fail(400, 'Body must be JSON'); } }
+        const raw = req.readableEnded ? req.body : await readBody(req);
+        if (typeof raw === 'string' || Buffer.isBuffer(raw)) {
+          if (String(raw).length) { try { body = JSON.parse(raw); } catch { throw fail(400, 'Body must be JSON'); } }
+        } else if (raw != null) body = raw;
+        if (!body || typeof body !== 'object') throw fail(400, 'Body must be a JSON object or array');
       }
       const out = await route.handler({ req, res, url, params, body, user });
       if (out?.redirect) return send(res, 302, '', { location: out.redirect });
@@ -312,11 +350,12 @@ export function createApp() {
       return send(res, 200, out ?? { ok: true });
     } catch (e) {
       const status = e.status || (e.upstream ? 502 : /connect|ECONN|ENOTFOUND|timeout|SMTP|IMAP|closed/i.test(e.message) && !e.stack?.includes('node:sqlite') ? 502 : 500);
-      if (status === 500) console.error('[error]', req.method, url.pathname, e);
-      send(res, status, { error: status === 500 ? 'Server error' : status === 502 ? `Mail or API provider error: ${e.message}` : e.message });
+      const hosted = process.env.VERCEL === '1';
+      if (status === 500 || (status === 502 && hosted)) console.error('[error]', req.method, url.pathname, hosted ? (e.code || e.name) : e);
+      send(res, status, { error: status === 500 ? 'Server error' : status === 502 ? (hosted ? 'A provider or database is temporarily unavailable' : `Mail or API provider error: ${e.message}`) : e.message });
     }
-  });
 }
+export function createApp() { return http.createServer(handleRequest); }
 
 function serveStatic(p, res) {
   const rel = p === '/' ? 'index.html' : decodeURIComponent(p).replace(/^\/+/, '');
@@ -327,9 +366,17 @@ function serveStatic(p, res) {
 }
 
 export function bootstrapData() {
-  if (!get('SELECT 1 x FROM sequences')) {
-    run('INSERT INTO sequences(name,steps,created_at) VALUES(?,?,?)', 'Proof-first outreach (4 steps)', JSON.stringify(sequences.DEFAULT_SEQUENCE), now());
-  }
+  run('INSERT INTO sequences(name,steps,created_at) SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM sequences)',
+    'Proof-first outreach (4 steps)', JSON.stringify(sequences.DEFAULT_SEQUENCE), now());
+}
+
+let initialized = false;
+export function initializeApp({vercel=false} = {}) {
+  if (vercel) process.env.VERCEL = '1';
+  if (initialized) return;
+  openDb();
+  bootstrapData();
+  initialized = true;
 }
 
 let ticking = false;
@@ -345,7 +392,7 @@ export function startScheduler(ms = cfg().schedulerMs) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const c = cfg();
-  openDb(); bootstrapData();
+  initializeApp();
   createApp().listen(c.port, () => console.log(`SignalForge on ${c.baseUrl} (data: ${c.dataDir})`));
   startScheduler();
 }

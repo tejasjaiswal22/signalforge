@@ -1,11 +1,13 @@
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
-import { cfg } from './config.js';
+import { cfg, remoteDatabaseConfig } from './config.js';
 import { CRM_SCHEMA, CRM_BACKFILL } from './crm-schema.js';
 
 let db;
 
 const SCHEMA = `
+CREATE TABLE IF NOT EXISTS runtime_leases(name TEXT PRIMARY KEY,owner TEXT NOT NULL,expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT, pass_hash TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'rep', created_at INTEGER NOT NULL);
@@ -47,21 +49,36 @@ CREATE TABLE IF NOT EXISTS activity(
   id INTEGER PRIMARY KEY, lead_id INTEGER, user_id INTEGER, kind TEXT NOT NULL, text TEXT, at INTEGER NOT NULL);
 `;
 
+const require = createRequire(import.meta.url);
 export function openDb(file) {
   if (db) db.close();
-  db = new DatabaseSync(file || path.join(cfg().dataDir, 'app.db'));
-  db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
-  db.exec(SCHEMA);
-  db.exec('BEGIN');
+  db = undefined;
+  const remote = !file && process.env.VERCEL === '1';
+  if (remote) {
+    const { url, authToken } = remoteDatabaseConfig();
+    const Libsql = require('libsql');
+    db = new Libsql(url, { authToken });
+    db.exec('PRAGMA foreign_keys=ON');
+  } else {
+    db = new DatabaseSync(file || path.join(cfg().dataDir, 'app.db'));
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+  }
   try {
-    db.exec(CRM_SCHEMA);
-    db.exec(CRM_BACKFILL);
-    db.exec('COMMIT');
+    // Cold starts share one durable database. Serialize first-time migrations.
+    db.exec('CREATE TABLE IF NOT EXISTS sf_schema_migrations(version INTEGER PRIMARY KEY)');
+    if (!db.prepare('SELECT 1 FROM sf_schema_migrations WHERE version=1').get()) tx(() => {
+      if (db.prepare('SELECT 1 FROM sf_schema_migrations WHERE version=1').get()) return;
+      db.exec(SCHEMA);
+      db.exec(CRM_SCHEMA);
+      db.exec(CRM_BACKFILL);
+      db.exec('INSERT INTO sf_schema_migrations(version) VALUES (1)');
+    });
+    return db;
   } catch (err) {
-    db.exec('ROLLBACK');
+    try { db.close(); } catch {}
+    db = undefined;
     throw err;
   }
-  return db;
 }
 
 export const get = (sql, ...p) => db.prepare(sql).get(...p);
@@ -70,8 +87,9 @@ export const run = (sql, ...p) => db.prepare(sql).run(...p);
 export const now = () => Date.now();
 
 export function tx(fn) {
-  db.exec('BEGIN');
-  try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; }
+  db.exec('BEGIN IMMEDIATE');
+  try { const r = fn(); db.exec('COMMIT'); return r; }
+  catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
 }
 
 export const DEFAULT_SETTINGS = {

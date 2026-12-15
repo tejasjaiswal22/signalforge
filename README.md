@@ -2,7 +2,7 @@
 
 An open-source outbound engine for teams that want signal-based prospecting without a stack of SaaS tools. It finds companies with a real buying signal, scores their fit, helps you get a verified contact, and runs email sequences **from your own Gmail, Outlook or any SMTP/IMAP mailbox**. Replies are detected automatically and stop the sequence.
 
-Zero npm dependencies. One Node process, one SQLite file. Runs anywhere Node 22 runs.
+Run locally with one Node process and one SQLite file, or on Vercel with durable SQLite-compatible storage. Requires Node 22.5 or newer.
 
 ## What it does
 
@@ -50,6 +50,17 @@ npm start                   # http://localhost:3000
 Open the app. The first account you create becomes the admin. Optional demo data: `npm run seed`.
 
 Requires Node 22.5 or newer (uses the built-in `node:sqlite`).
+
+## Deploy on Vercel
+
+The Vercel configuration serves the public site and runs the API as a Node function. It deliberately never writes CRM data or encryption keys to the function filesystem.
+
+1. Import this repository in Vercel as **Other** (not Next.js). Select Node.js **22.x** or newer, use the repo root, and leave the repository's routing and output settings intact. Do not override the output directory or use a Static-only preset.
+2. In [Vercel Marketplace](https://vercel.com/marketplace/tursocloud), connect a Turso Cloud database to the SignalForge project. Confirm **TURSO_DATABASE_URL** and **TURSO_AUTH_TOKEN** exist in the deployment environment. Keep preview and production databases separate. A new database starts empty; if migrating real records, import a backup into the durable database before using the new deployment.
+3. In Project Settings → Environment Variables, add **APP_SECRET** and **SETUP_TOKEN**, two distinct random strings. To generate each, run `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"` locally. Keep **APP_SECRET** stable for existing encrypted mailbox credentials, and keep both values out of Git and chat. Set **BASE_URL** to the public production URL if needed for OAuth; otherwise the app uses Vercel's supplied hostname.
+4. Redeploy, check `/healthz` for `{"ok":true}`, then open the site and enter **SETUP_TOKEN** to create the first admin. Later sign-ins use your account password, not the setup token. No mailbox keys are needed to try leads, accounts, and deals.
+
+The function does not run a background interval. Manual queue approval and **Sync now** in mailbox settings work without a cron job. To enable scheduled processing, set a strong **CRON_SECRET** and add a Vercel Cron entry for `/api/cron` with a schedule supported by your plan. Outbound auto-send remains separately opt-in. Do not expect minute-by-minute processing on a daily schedule.
 
 ## Connect your mailbox
 

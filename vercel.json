@@ -1,0 +1,23 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "outputDirectory": "public",
+  "functions": {
+    "api/signalforge.js": {
+      "includeFiles": "node_modules/@libsql/linux-*-gnu/**"
+    }
+  },
+  "routes": [
+    {
+      "handle": "filesystem"
+    },
+    {
+      "src": "^/((?:(?:api|auth)/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*|mcp|healthz))/?$",
+      "dest": "/api/signalforge?__signalforge_path=/$1"
+    },
+    {
+      "src": "^/$",
+      "dest": "/index.html"
+    }
+  ]
+}
