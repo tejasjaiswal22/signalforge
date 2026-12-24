@@ -29,7 +29,10 @@ async function render(hash, bootstrap) {
 test('first admin never sees a setup-token field; only a private link opens onboarding', async () => {
   const setup = {needsSetup:true,setupTokenRequired:true};
   const anonymous = await render('',setup);
-  assert.equal(find(anonymous.app,e=>e.tag==='form'),undefined);
+  assert.equal(find(anonymous.app,e=>e.id==='auth-name'),undefined);
+  assert.equal(find(anonymous.app,e=>e.text==='Create admin account'),undefined);
+  assert.ok(find(anonymous.app,e=>e.text==='Sign in'));
+  assert.ok(find(anonymous.app,e=>e.attributes.href==='/?signup=1'));
   const owner = await render('#admin-setup=fixture%3F%26',setup);
   assert.equal(owner.location.hash,'');
   const fields=['auth-name','auth-email','auth-password'];

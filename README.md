@@ -4,9 +4,15 @@ An open-source outbound engine for teams that want signal-based prospecting with
 
 Run locally with one Node process and one SQLite file, or on Vercel with durable SQLite-compatible storage. Requires Node 22.5 or newer.
 
-## Try the interactive workspace
+## Sign up for a private CRM
 
-Open [the live demo](https://signalforge-kappa.vercel.app/demo.html?start=1) or visit `/demo.html` for the sample email and password form. That form discards both values. The demo uses fictional teammates and a separate in-tab data store. Edits survive a reload in the same tab. Use **Reset demo** to remove changes and saved demo views. Use sample data only. The demo cannot send mail, access the team API, enrich contacts, or create real users.
+[Create your workspace](https://signalforge-kappa.vercel.app/?signup=1) or [sign in](https://signalforge-kappa.vercel.app/). Choose an email and password. Each signup starts with an empty CRM and is the administrator of that workspace only. The email is a login identifier. There is no email verification or automated password recovery. Save your password securely.
+
+Open Settings to add teammates. Each email can have one self-service login. Ask teammates to change temporary passwords under Settings. Leads, accounts, deals, notes, routing rules, fit settings, sequence drafts and activity are stored on the server. CRM data survives closing the tab and signing in elsewhere. Filters saved as views stay in that browser.
+
+Each private workspace uses an isolated SQLite database per request with a versioned snapshot saved in the configured database. Writes check the revision to avoid overwriting concurrent edits. The small-team version limits each workspace to 1.5 MB of serialized records and CSV imports to 350 KB per batch. Use the dedicated installation for larger datasets, real sending, live enrichment, provider credits and MCP. New signups have no access to installation secrets or resources. The first installation administrator still requires the private setup link when configured. Once initialized, the dedicated login is at `/?outbound=1`.
+
+The optional `/demo.html` page is separate. It uses fictional data stored in a single browser tab.
 
 - **My work** brings together personal follow-ups, open opportunities, replies and new leads with signals. Due dates use your browser's local calendar. The lead widgets include unassigned leads.
 - **Routing** lets admins assign new leads to a teammate by signal type. A new record without a matching rule stays with its creator. Reimports keep existing owners. The lead owner is suggested for the deal handoff and can be changed.
@@ -14,7 +20,7 @@ Open [the live demo](https://signalforge-kappa.vercel.app/demo.html?start=1) or 
 - **Deals** supports board and table views, drag and drop, owner filters, notes and overdue or unscheduled next steps. A stale deal has gone 14 days without a deal update. A past close date is tracked separately. The owner or an admin can edit a deal or log a note.
 - **Reports** shows pipeline, wins and outcomes by buying signal. Unknown amounts do not contribute to totals. Amounts stay in their original currencies. Win rate is wins divided by all closed deals. The monthly figure includes open deals expected to close from today through month-end.
 
-The team workspace still uses the protected owner setup described below. Team routing starts empty. No mailbox or paid enrichment provider is required for CRM features.
+The dedicated outbound installation still uses the protected owner setup described below. Team routing starts empty. No mailbox or paid enrichment provider is required for CRM features.
 
 ## What it does
 
@@ -33,7 +39,7 @@ The team workspace still uses the protected owner setup described below. Team ro
 - **Accounts** group outbound leads by normalized domain when available, with a company-name fallback. One account can have several contacts and deals.
 - From a lead, choose **Create / hand off deal**, assign a teammate, and set the next step. SignalForge captures the latest visible account signal and the source contact as they were at handoff, shares conversation snippets up to that point, and stops that lead’s active outbound sequences. A message already in flight may still complete.
 - **Deals** track qualification, discovery, proposal, won, and lost. The creator can follow the handoff; the current owner or an admin can edit it. Stage and ownership updates are recorded in the deal history.
-- The app is still **one workspace per installation**, not multi-client hosting. Use separate instances for separate clients.
+- The connected outbound engine is **one installation per team**. Use separate installations for clients that need sending or provider access.
 - For an existing deployment, take a SQLite backup before upgrading (use a proper online backup, or stop the app first). CRM tables are added and backfilled on startup; legacy leads and sequences stay intact. Test on a copy before deploying on a production database.
 
 CSV imports can include an optional **Signal Type** column (`funding`, `hiring`, `launch`, or `news`). Rows without a recognized type keep the existing manual-signal behavior.
@@ -59,7 +65,7 @@ export $(grep -v '^#' .env | xargs)
 npm start                   # http://localhost:3000
 ```
 
-Open the app. The first account you create becomes the admin. Optional demo data: `npm run seed`.
+Open the app. For a local installation without a setup token the first installation account becomes the admin. For a separate private CRM use `/?signup=1`. Optional demo data: `npm run seed`.
 
 Requires Node 22.5 or newer (uses the built-in `node:sqlite`).
 

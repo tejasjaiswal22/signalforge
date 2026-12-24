@@ -61,7 +61,7 @@ async function boot() {
     await enter(app);
   } catch(e) {
     fill(app,h('div',{class:'login'},h('h1',null,'SignalForge'),h('p',{class:'notice err'},e.message),
-      h('button',{class:'btn',onclick:boot},'Retry'),!demo && demoLink()));
+      h('button',{class:'btn',onclick:boot},'Retry')));
   }
 }
 async function enter(app) {
@@ -69,7 +69,7 @@ async function enter(app) {
   if (!S.user) {
     try { await authScreen(); }
     catch (err) { put(app, h('div', { class: 'login' }, h('h1', null, 'SignalForge'), h('div', { class: 'notice err' }, err.message),
-      h('button',{ class:'btn',onclick:boot },'Retry'),demoLink())); }
+      h('button',{ class:'btn',onclick:boot },'Retry'))); }
     return;
   }
   const [status, seqs, cfg] = await Promise.all([api('GET', '/api/status'), api('GET', '/api/sequences'), api('GET','/api/settings')]);
@@ -77,22 +77,43 @@ async function enter(app) {
   S.status = status; S.seqs = seqs;
   shell(); route();
 }
-function demoLink() { return h("a",{class:"btn pri start",href:"/demo.html?start=1"},"Open interactive demo →"); }
+
 async function authScreen() {
   const { needsSetup,setupTokenRequired } = await api('GET', '/api/bootstrap');
   const labelField = (label, input) => h('div', { class: 'f' }, h('label', { for:input.id }, label), input);
   const title = needsSetup ? 'Set up your workspace' : 'Welcome back';
   const brand = h('div', { class:'brand', style:'padding-left:0' }, h('i',null,svgLogo()), 'SignalForge');
   const frame = (...body) => put($('#app'), h('div', { class:'login' }, brand, h('h1',null,title), ...body));
-  if (needsSetup && setupTokenRequired && !privateSetupToken) {
+  const query = new URLSearchParams(location.search);
+  if (!privateSetupToken && (query.has('signup') || query.has('login') ||
+      (needsSetup && setupTokenRequired) || (!needsSetup && !query.has('outbound')))) {
+    const signup = query.has('signup');
+    const email = h('input',{id:'auth-email',type:'email',required:true,maxlength:254,placeholder:'you@company.com',autocomplete:'username'});
+    const password = h('input',{id:'auth-password',type:'password',required:true,minlength:8,maxlength:256,
+      placeholder:signup?'At least 8 characters':'Your password',autocomplete:signup?'new-password':'current-password'});
+    const submit = h('button',{class:'btn pri start',type:'submit'},signup?'Create workspace':'Sign in');
+    const error = h('p',{class:'notice err small',role:'alert',hidden:true});
+    const signIn = async e=>{
+      e.preventDefault();
+      if (submit.disabled) return;
+      submit.disabled=true;
+      error.hidden=true;
+      try {
+        await api('POST',signup?'/api/workspaces/signup':'/api/workspaces/login',{email:email.value.trim(),password:password.value});
+        password.value='';
+        history.replaceState(null,'','/');
+        await boot();
+      } catch(err) {
+        error.textContent=err.message;
+        error.hidden=false;
+      } finally {submit.disabled=false;}
+    };
     put($('#app'),h('div',{class:'login welcome'},brand,
-      h('div',{class:'eyebrow'},'Interactive demo'),
-      h('h1',null,'From buying signal to closed deal'),
-      h('p',{class:'sub'},'Route a lead to a teammate, review your follow-ups and move a deal through the pipeline.'),
-      demoLink(), h('a',{class:'crm-link small',href:'/demo.html'},'Try the sample signup'),
-      h('p',{class:'sub small'},'Sample data stays in this tab. No emails are sent.'),
-      h('details',{class:'private'},h('summary',null,'Team workspace'),
-        h('p',null,'The owner can open the private setup link to create the first admin.'))));
+      h('h1',null,signup?'Create your workspace':'Welcome back'),
+      h('p',{class:'sub'},signup?'Start a private CRM for your contacts, deals and follow-ups.':'Sign in to your SignalForge workspace.'),
+      h('form',{onsubmit:signIn},labelField('Email',email),labelField('Password',password),error,submit),
+      h('a',{class:'crm-link',href:signup?'/?login=1':'/?signup=1'},signup?'Already have a workspace? Sign in':'Create a workspace'),
+      !needsSetup && h('p',{class:'private'},h('a',{class:'crm-link small',href:'/?outbound=1'},'Outbound installation sign-in'))));
     return;
   }
   if (!needsSetup) privateSetupToken = null;
@@ -117,11 +138,15 @@ async function authScreen() {
     } finally { btn.disabled = false; }
   };
   frame(h('p', { class:'sub' }, needsSetup ? 'You’ll be the workspace admin. Add teammates later in Settings.' : 'Sign in to your outbound workspace.'),
-    h('form', { class:'card', onsubmit:submit }, needsSetup && labelField('Name',name), labelField('Email',email), labelField('Password',pw), btn, message), !privateSetupToken && demoLink());
+    h('form', { class:'card', onsubmit:submit }, needsSetup && labelField('Name',name), labelField('Email',email), labelField('Password',pw), btn, message));
 }
 
+function canView(key) {
+  if(demo && key==='settings') return false;
+  return !(demo || S.user?.workspace) || !['discover','queue'].includes(key);
+}
 function shell() {
-  const nav = [['work', 'My work'], ['dashboard', 'Reports'], ['leads', 'Leads'], ['accounts', 'Accounts'], ['deals', 'Deals'], ['discover', 'Discover'], ['queue', 'Queue'], ['sequences', 'Sequences'], ['activity', 'Activity'], ['routing', 'Routing'], ['settings', 'Settings']].filter(([key])=>!demo || !['discover','queue','settings'].includes(key));
+  const nav = [['work', 'My work'], ['dashboard', 'Reports'], ['leads', 'Leads'], ['accounts', 'Accounts'], ['deals', 'Deals'], ['discover', 'Discover'], ['queue', 'Queue'], ['sequences', 'Sequences'], ['activity', 'Activity'], ['routing', 'Routing'], ['settings', 'Settings']].filter(([key])=>canView(key));
   $('#app').replaceChildren(h('div', { class: 'shell' },
     h('aside', { class: 'side' }, h('div', { class: 'brand' }, h('i', null, svgLogo()), 'SignalForge'),
       h('nav', { class: 'nav' }, nav.map(([k, l]) => h('a', { href: `#/${k}`, 'data-k': k }, navIcon(k), h('span',{class:'grow'},l), k === 'queue' ? h('span', { class: 'badge', id: 'qbadge', hidden: true }) : null))),
@@ -145,7 +170,7 @@ function route() {
   const main = h('div');
   root.replaceChildren(main);
   if (demo) main.append(h('div',{class:'demo-flag'},pill('Demo','ok'),'Samples only · Saved in this tab · Sending disabled',h('a',{class:'crm-link',href:'/'},'Exit')));
-  (Object.hasOwn(views,k) && (!demo || !['discover','settings','queue'].includes(k)) ? views[k] : views.work)(main, new URLSearchParams(qs || '')).catch((e) => main.append(h('div', { class: 'notice err' }, e.message)));
+  (Object.hasOwn(views,k) && canView(k) ? views[k] : views.work)(main, new URLSearchParams(qs || '')).catch((e) => main.append(h('div', { class: 'notice err' }, e.message)));
 }
 const head = (title, sub, ...actions) => h('div', { class: 'head' }, h('div', null, h('h1', null, title), sub && h('div', { class: 'sub' }, sub)), h('div', { class: 'row' }, actions));
 
@@ -154,10 +179,10 @@ async function dashboard(m) {
   const [s, act, rows] = await Promise.all([api('GET', '/api/stats'), api('GET', '/api/activity'), api('GET','/api/deals')]);
   put(m,head('Reports','Pipeline value and outcomes by original buying signal.'),pipelineStats(rows),signalReport(rows));
   const st = S.status; const max = Math.max(1, ...Object.values(s.leadsByStage));
-  put(m, head('Outbound', demo?'Sample lead stages and activity.':'Email metrics cover the last 30 days.'),
-    !demo && (st.next.length > 1 || !st.mailboxes.length) ? h('div', { class: 'card', style: 'margin-bottom:14px' }, h('h2', null, 'Get set up'),
+  put(m, head('Outbound', demo?'Sample lead stages and activity.':S.user.workspace?'Lead stages and recent activity.':'Email metrics cover the last 30 days.'),
+    !demo && !S.user.workspace && (st.next.length > 1 || !st.mailboxes.length) ? h('div', { class: 'card', style: 'margin-bottom:14px' }, h('h2', null, 'Get set up'),
       h('div', { class: 'grid' }, st.next.map((n) => h('div', { class: 'row' }, pill('todo', 'warn'), n)))) : null,
-    !demo && h('div', { class: 'grid g4' }, [[s.total, 'Leads'], [s.tierA, 'Tier A (75+)'], [s.sent30d, 'Emails sent'], [s.replyRate == null ? '–' : `${s.replyRate}%`, `Reply rate (${s.replied30d} replied)`], [s.queueDue, 'Due in queue']]
+    !demo && !S.user.workspace && h('div', { class: 'grid g4' }, [[s.total, 'Leads'], [s.tierA, 'Tier A (75+)'], [s.sent30d, 'Emails sent'], [s.replyRate == null ? '–' : `${s.replyRate}%`, `Reply rate (${s.replied30d} replied)`], [s.queueDue, 'Due in queue']]
       .map(([v, l]) => h('div', { class: 'card stat' }, h('b', null, v), h('span', null, l)))),
     h('div', { class: 'grid g2', style: 'margin-top:14px' },
       h('div', { class: 'card' }, h('h2', null, 'Pipeline'), STAGES.map((k) => h('div', { style: 'margin-bottom:10px' }, h('div', { class: 'row small' }, h('span', { class: 'grow' }, k), h('b', null, (s.leadsByStage[k]||0))), h('div', { class: 'bar' }, h('i', { style: `width:${((s.leadsByStage[k]||0) / max) * 100}%` }))))),
@@ -245,10 +270,10 @@ async function leadDrawer(id, done) {
       h('div', { class: 'row' }, h('h2', { class: 'grow', style: 'margin:0' }, l.company || l.domain), scoreEl(l), pill(l.stage)),
       h('div', { class: 'card', style: 'margin:14px 0' }, h('div', { class: 'small' }, l.score_reasons.map((r) => h('div', null, r))), l.fit_reason ? h('div', { class: 'muted small', style: 'margin-top:6px' }, l.fit_reason) : null),
       h('div', { class: 'row', style: 'margin-bottom:6px' },
-        h('button', { class: 'btn sm', onclick: (e) => run(e.target, async () => { await api('POST', `/api/leads/${id}/score`, { ai: true }); render(); done(); }, 'Rescored') }, demo?'Rescore':'Rescore (AI if set up)'),
-        !demo && h('button', { class: 'btn sm', onclick: (e) => run(e.target, async () => { const r = await api('POST', `/api/leads/${id}/hiring`); render(); done(); return r; }, (r) => (r.openRoles ? `${r.openRoles} open roles, ${r.added} new hiring signals` : 'No public job board found for this company')) }, 'Check hiring'),
-        !demo && h('button', { class: 'btn sm', onclick: (e) => run(e.target, async () => { const r = await api('POST', `/api/leads/${id}/enrich`); render(); done(); return r; }, (r) => (r.matched ? `Found ${r.email || 'profile'} (${r.email_status})` : 'No match found')) }, 'Find email (Apollo)'),
-        !demo && h('button', { class: 'btn sm', onclick: (e) => run(e.target, async () => api('POST', `/api/leads/${id}/mx`), (r) => (r.ok ? `Domain can receive mail (${r.reason})` : `Problem: ${r.reason}`)) }, 'Check domain')),
+        h('button', { class: 'btn sm', onclick: (e) => run(e.target, async () => { await api('POST', `/api/leads/${id}/score`, { ai: true }); render(); done(); }, 'Rescored') }, demo || S.user.workspace?'Rescore':'Rescore (AI if set up)'),
+        !demo && !S.user.workspace && h('button', { class: 'btn sm', onclick: (e) => run(e.target, async () => { const r = await api('POST', `/api/leads/${id}/hiring`); render(); done(); return r; }, (r) => (r.openRoles ? `${r.openRoles} open roles, ${r.added} new hiring signals` : 'No public job board found for this company')) }, 'Check hiring'),
+        !demo && !S.user.workspace && h('button', { class: 'btn sm', onclick: (e) => run(e.target, async () => { const r = await api('POST', `/api/leads/${id}/enrich`); render(); done(); return r; }, (r) => (r.matched ? `Found ${r.email || 'profile'} (${r.email_status})` : 'No match found')) }, 'Find email (Apollo)'),
+        !demo && !S.user.workspace && h('button', { class: 'btn sm', onclick: (e) => run(e.target, async () => api('POST', `/api/leads/${id}/mx`), (r) => (r.ok ? `Domain can receive mail (${r.reason})` : `Problem: ${r.reason}`)) }, 'Check domain')),
       h('div', { class: 'row' }, h('button', { class: 'btn pri', type: 'button', onclick: (e) => run(e.currentTarget, async () => { await dealForm({ lead: l }); close(); }) }, 'Create / hand off deal')),
       copyPreview(l),
       h('h3', null, 'Details'),field('Lead owner',owner),
@@ -269,7 +294,7 @@ async function leadDrawer(id, done) {
       h('h3', null, 'Sequence'),
       l.enrollments.map((e) => h('div', { class: 'row small' }, pill(e.status, e.status === 'active' ? 'ok' : ''), `${e.sequence_name}, step ${Math.min(e.step + 1, 99)}`)),
       hasSeq ? h('div', { class: 'row', style: 'margin-top:8px' }, h('div', { class: 'grow' }, seqSel), h('div', { class: 'grow' }, mbSel), h('button', { class: 'btn pri', onclick: (e) => run(e.target, async () => { const r = await api('POST', '/api/enroll', { leadIds: [id], sequenceId: Number(seqSel.value), mailboxId: Number(mbSel.value) }); render(); done(); if (r.errors.length) throw new Error(r.errors[0]); return r; }, 'Enrolled. First step is in your Queue') }, 'Enroll'))
-        : h('div', { class: 'notice', style: 'margin-top:8px' }, demo?'Draft and preview emails here. Sending is disabled in the demo.':'Connect a mailbox in Settings to enroll leads.'),
+        : h('div', { class: 'notice', style: 'margin-top:8px' }, demo?'Draft and preview emails here. Sending is disabled in the demo.':S.user.workspace?'Preview sequence drafts here. Email sending requires the outbound installation.':'Connect a mailbox in Settings to enroll leads.'),
       h('h3', null, 'Conversation'),
       l.messages.length ? h('div', { class: 'tl' }, l.messages.map((x) => h('div', null, h('b', null, x.direction === 'out' ? 'Sent: ' : 'Reply: '), x.subject, x.snippet ? h('div', { class: 'muted small' }, x.snippet.slice(0, 160)) : null, h('div', { class: 'muted small' }, ago(x.at))))) : h('div', { class: 'muted' }, 'No emails yet.'),
       h('h3', null, 'Timeline'), feed(l.activity.map((a) => ({ ...a }))));
@@ -472,7 +497,7 @@ function seqEditor(seq) {
     const body = h('textarea', { value: s.body, oninput: (e) => { s.body = e.target.value; wc.textContent = `${e.target.value.trim().split(/\s+/).filter(Boolean).length} words`; } }); body.dispatchEvent(new Event('input'));
     return h('div', { class: 'step' }, h('div', { class: 'row' }, h('b', { class: 'grow' }, `Step ${i + 1}`), wc, h('button', { class: 'btn sm bad', onclick: () => { steps.splice(i, 1); draw(); } }, 'Remove')),
       h('div', { class: 'two', style: 'margin-top:8px' }, field('Send on day', h('input', { type: 'number', min: 0, value: s.day, oninput: (e) => (s.day = Number(e.target.value)) })),
-        field('Channel', h('select', { onchange: (e) => { s.channel = e.target.value; draw(); } }, ['email', 'linkedin', 'call'].map((c) => h('option', { value: c, selected: c === s.channel }, c === 'email' ? demo?'email (preview)':'email (sent for you)' : `${c} (manual task)`))))),
+        field('Channel', h('select', { onchange: (e) => { s.channel = e.target.value; draw(); } }, ['email', 'linkedin', 'call'].map((c) => h('option', { value: c, selected: c === s.channel }, c === 'email' ? demo || S.user.workspace?'email (preview)':'email (sent for you)' : `${c} (manual task)`))))),
       s.channel === 'email' && i === 0 ? field('Subject', h('input', { value: s.subject, oninput: (e) => (s.subject = e.target.value) })) : null,
       s.channel !== 'email' ? field('Note to yourself', h('input', { value: s.note || '', oninput: (e) => (s.note = e.target.value) })) : null,
       field(s.channel === 'email' ? 'Body (plain text, aim for under 80 words)' : 'Task text', body));
@@ -492,12 +517,27 @@ async function activity(m) {
 
 // ---------------- settings ----------------
 async function settings(m, qs) {
-  const [mbs, cfg, keys, st] = await Promise.all([api('GET', '/api/mailboxes'), api('GET', '/api/settings'), api('GET', '/api/keys'), api('GET', '/api/status')]);
+  const [mbs, cfg, keys, st] = S.user.workspace ? [[],await api('GET','/api/settings'),[],S.status] : await Promise.all([api('GET', '/api/mailboxes'), api('GET', '/api/settings'), api('GET', '/api/keys'), api('GET', '/api/status')]);
   S.status = st; const admin = S.user.role === 'admin';
   if (qs.get('connected')) toast(`Connected ${qs.get('connected')}`); if (qs.get('error')) toast(qs.get('error'), true);
   put(m, head('Settings'));
 
+  if (S.user.workspace) {
+    const old=h('input',{type:'password',autocomplete:'current-password',required:true});
+    const next=h('input',{type:'password',autocomplete:'new-password',minlength:8,maxlength:256,required:true});
+    const save=h('button',{type:'submit',class:'btn'},'Change password');
+    put(m,h('div',{class:'card section'},h('h2',null,'Your workspace'),
+      h('p',{class:'muted'},S.user.email+' · Private CRM · Data saved on the server'),
+      h('p',{class:'small muted'},'Sequence drafts stay in this workspace. Sending and external enrichment require the separately configured outbound installation.'),
+      h('details',null,h('summary',null,'Password'),
+        h('form',{onsubmit:e=>{e.preventDefault();run(save,async()=>{
+          await api('POST','/api/workspaces/password',{current:old.value,password:next.value});
+          old.value=next.value='';
+        },'Password updated. Other sessions signed out.');}},
+          field('Current password',old),field('New password',next),save))));
+  }
   const p = st.providers;
+  if (!S.user.workspace)
   put(m, h('div', { class: 'card', style: 'margin-bottom:14px' }, h('h2', null, 'Mailboxes'),
     mbs.length ? h('div', { class: 'tbl', style: 'margin-bottom:12px' }, h('table', null, h('thead', null, h('tr', null, ['Mailbox', 'Status', 'Sent today', 'Daily limit', 'Last sync', ''].map((x) => h('th', null, x)))),
       h('tbody', null, mbs.map((b) => h('tr', null, h('td', null, h('b', null, b.email), h('div', { class: 'muted small' }, b.provider)),
@@ -515,6 +555,7 @@ async function settings(m, qs) {
     h('p', { class: 'muted small' }, `Gmail: ${p.gmail ? 'ready' : 'not configured'}  ·  Outlook: ${p.outlook ? 'ready' : 'not configured'}  ·  SMTP/IMAP: always available (Zoho, Fastmail, Yahoo, your own domain, Outlook with an app password).`)));
 
   if (admin) {
+    if (!S.user.workspace) {
     const s = cfg.sending; const f = {};
     const tzs = ['Asia/Kolkata', 'UTC', 'America/New_York', 'America/Los_Angeles', 'Europe/London', 'Europe/Berlin', 'Asia/Singapore', 'Australia/Sydney'];
     if (!tzs.includes(s.tz)) tzs.unshift(s.tz);
@@ -527,6 +568,7 @@ async function settings(m, qs) {
       field('Opt-out line added to every email (leave empty for none)', (f.optOutLine = h('input', { value: s.optOutLine }))),
       h('button', { class: 'btn pri', onclick: (e) => run(e.target, () => api('PUT', '/api/settings/sending', { autoSend: f.autoSend.checked, allowUnverified: f.allowUnverified.checked, tz: f.tz.value, minGapSec: Number(f.minGapSec.value), startHour: Number(f.startHour.value), endHour: Number(f.endHour.value), days: f.days.value.split(',').map((x) => Number(x.trim())).filter((x) => x >= 0 && x <= 6), optOutLine: f.optOutLine.value }), 'Saved') }, 'Save sending rules')));
 
+    }
     const i = cfg.icp; const g = {}; const list = (v) => v.join(', '); const parse = (v) => v.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
     put(m, h('div', { class: 'card', style: 'margin-bottom:14px' }, h('h2', null, 'Ideal customer profile (drives fit score)'),
       field('Industry keywords', (g.keywords = h('input', { value: list(i.keywords) }))), field('Decision-maker titles', (g.titles = h('input', { value: list(i.titles) }))),
@@ -535,6 +577,7 @@ async function settings(m, qs) {
       field('Role keywords for job-board hiring signals', (g.roleKeywords = h('input', { value: list(i.roleKeywords || ['gtm', 'growth', 'sales', 'revenue', 'outbound', 'sdr', 'bdr']) }))),
       h('button', { class: 'btn pri', onclick: (e) => run(e.target, async () => { await api('PUT', '/api/settings/icp', { keywords: parse(g.keywords.value), titles: parse(g.titles.value), countries: parse(g.countries.value), minSize: Number(g.minSize.value), maxSize: Number(g.maxSize.value), roleKeywords: parse(g.roleKeywords.value) }); await api('POST', '/api/leads/rescore', {}); }, 'Saved and rescored all leads') }, 'Save ICP')));
 
+    if (!S.user.workspace) {
     const e = cfg.enrich; const sd = cfg.sender; let en; let sn;
     put(m, h('div', { class: 'card', style: 'margin-bottom:14px' }, h('h2', null, 'Sender and credits'),
       h('div', { class: 'two' }, field('Sender name used in {{sender_name}}', (sn = h('input', { value: sd.name, placeholder: S.user.name || 'Your name' }))), field(`Max Apollo enrichments per day (${st.intelligence.apollo_enrichment ? 'Apollo connected' : 'APOLLO_API_KEY not set'})`, (en = h('input', { type: 'number', min: 0, value: e.maxPerDay })))),
@@ -542,17 +585,20 @@ async function settings(m, qs) {
       h('p', { class: 'muted small' }, `AI fit check: ${st.intelligence.ai_fit ? 'on' : 'off (set ANTHROPIC_API_KEY)'}  ·  Web discovery: ${st.intelligence.exa_discovery ? 'on' : 'off (set EXA_API_KEY)'}  ·  Hacker News discovery and job-board signals: always on.`)));
   }
 
+  }
+  if (!S.user.workspace) {
   const keyOut = h('div');
   put(m, h('div', { class: 'card', style: 'margin-bottom:14px' }, h('h2', null, 'API keys and MCP'),
     h('p', { class: 'muted' }, 'Let Claude, Cursor or Codex drive SignalForge over MCP. The server speaks Streamable HTTP at /mcp with a Bearer key.'),
     keys.map((k) => h('div', { class: 'row small', style: 'margin-bottom:4px' }, h('code', null, `${k.label} #${k.id}`), h('span', { class: 'muted' }, ago(k.created_at)), h('button', { class: 'btn sm bad', onclick: async () => { await run(null, () => api('DELETE', `/api/keys/${k.id}`), 'Revoked'); route(); } }, 'Revoke'))),
     h('button', { class: 'btn', onclick: (b) => run(b.target, async () => { const r = await api('POST', '/api/keys', { label: 'mcp' }); keyOut.replaceChildren(h('div', { class: 'notice ok' }, 'Copy this key now, it is shown once.'), h('pre', { class: 'code' }, r.key), h('div', { class: 'muted small' }, 'Claude Code:'), h('pre', { class: 'code' }, `claude mcp add --transport http signalforge ${location.origin}/mcp --header "Authorization: Bearer ${r.key}"`)); }) }, 'Create API key'), keyOut));
 
+  }
   if (admin) {
     const users = await api('GET', '/api/users'); const u = {};
     put(m, h('div', { class: 'card' }, h('h2', null, 'Team'), users.map((x) => h('div', { class: 'row small', style: 'margin-bottom:4px' }, h('b', null, x.name || x.email), x.email, pill(x.role))),
       h('h3', null, 'Add teammate'), h('div', { class: 'two' }, field('Email', (u.email = h('input', { type: 'email' }))), field('Name', (u.name = h('input')))),
-      h('div', { class: 'two' }, field('Temporary password (8+ chars)', (u.password = h('input', { type: 'text' }))), field('Role', (u.role = h('select', null, h('option', { value: 'rep' }, 'rep (own leads and mailboxes)'), h('option', { value: 'admin' }, 'admin'))))),
+      h('div', { class: 'two' }, field('Temporary password (8+ chars)', (u.password = h('input', { type: 'password', autocomplete:'new-password' }))), field('Role', (u.role = h('select', null, h('option', { value: 'rep' }, 'rep (own leads and mailboxes)'), h('option', { value: 'admin' }, 'admin'))))),
       h('button', { class: 'btn', onclick: (b) => run(b.target, async () => { await api('POST', '/api/users', Object.fromEntries(Object.entries(u).map(([k, v]) => [k, v.value]))); route(); }, 'Teammate added') }, 'Add teammate')));
   }
 }

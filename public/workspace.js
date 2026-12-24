@@ -99,6 +99,10 @@ async function myWork(m) {
   const unverified=assigned.filter(l=>l.stage==='new' && (!l.email || l.email_status!=='verified'));
   put(m,head('My work',intro+' · '+(S.user.name||S.user.email),
       linkButton('View pipeline','#/deals'),h('button',{class:'btn pri',onclick:()=>addLeadDialog(refresh)},'+ Add lead')),
+    !leads.length && !rows.length && h('div',{class:'card section'},h('h2',null,'Add your first lead'),
+      h('p',{class:'muted'},'Start with one company or import a CSV. Open a lead to assign it or create your first deal.'),
+      h('div',{class:'row'},h('button',{class:'btn',onclick:importDialog},'Import CSV'),
+       S.user.role==='admin' && !demo && linkButton('Add teammates','#/settings'),linkButton('Set up routing','#/routing'))),
     h('div',{class:'metrics'},
       metric('My open pipeline',valueOfDeals(mine),mine.length+' open deals','#/deals?owner=mine&view=open'),
       metric('Follow-ups',due.length,'Due today or overdue','#/deals?owner=mine&view=due'),
@@ -106,7 +110,7 @@ async function myWork(m) {
       metric('Check email',unverified.length,'New leads to verify','#/leads?status=check&owner=mine&stage=new')),
     h('div',{class:'work-grid'},
       h('div',null,group('Next actions',[...due,...review].map(step),'You’re caught up. Set a next step on each open deal.'),
-        !demo && h('div',{class:'row card section'},h('strong',{class:'grow'},stats.queueDue+' sequence steps due'),linkButton('Review queue','#/queue')),
+        !demo && !S.user.workspace && h('div',{class:'row card section'},h('strong',{class:'grow'},stats.queueDue+' sequence steps due'),linkButton('Review queue','#/queue')),
         group('Replies to review',replies.slice(0,6).map(leadItem),'No replies to review.')),
       h('div',null,group('Top buying signals',top.map(leadItem),'Add a new lead with a buying signal.'),
         group('Team pipeline', ['qualified','discovery','proposal'].map(stage=>{
@@ -158,7 +162,7 @@ function filters(m,qs,controls,draw) {
 }
 
 function savedViews(m,values,area) {
-  const key=demo?'sf.demo.views':'sf.views.'+S.user.id;
+  const key=demo?'sf.demo.views':(S.user.workspace?'sf.personal.views.':'sf.views.')+S.user.id;
   const box=h('div',{class:'row views'});
   function read(){
     try {return JSON.parse((demo?sessionStorage:localStorage).getItem(key)||'[]').filter(x=>x.area==='deals'||x.area==='leads');}
@@ -277,7 +281,7 @@ function copyPreview(l) {
     }):'Create a sequence to preview your copy.');
   };
   seq.addEventListener('change',draw);draw();
-  put(details,h('p',{class:'muted small'},'Draft only. Final sender, opt-out text and delivery checks apply in the team queue.'),seq,sample);
+  put(details,h('p',{class:'muted small'},S.user.workspace?'Draft only. You can edit your template under Sequences.':'Draft only. Final sender, opt-out text and delivery checks apply in the team queue.'),seq,sample);
   return details;
 }
 
