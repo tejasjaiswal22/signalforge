@@ -3,45 +3,8 @@ import { cfg } from './config.js';
 import { http } from './mail/util.js';
 import { fail } from './errors.js';
 
-const KIND_WEIGHT = { hiring: 1, funding: 1, launch: 0.85, manual: 0.8, news: 0.6, other: 0.5 };
-const HALF_LIFE_DAYS = 21;
-const hit = (hay, needles) => needles.some((n) => n && hay.includes(n.toLowerCase()));
-
-// Deterministic score out of 100 with plain-language reasons. Same inputs, same score.
-export function ruleScore(lead, signals, icp) {
-  const reasons = []; let score = 0;
-
-  // Signal (max 40): strongest signal, decayed by age, small bonus for stacking.
-  const t = now();
-  const sc = signals.map((s) => (KIND_WEIGHT[s.kind] ?? 0.5) * Math.pow(0.5, (t - s.detected_at) / 86400000 / HALF_LIFE_DAYS));
-  if (sc.length) {
-    const best = Math.max(...sc);
-    const pts = Math.min(40, Math.round(best * 34 + Math.min(sc.length - 1, 3) * 2));
-    score += pts;
-    const top = signals[sc.indexOf(best)];
-    const age = Math.max(0, Math.round((t - top.detected_at) / 86400000));
-    reasons.push(`+${pts} signal: ${top.kind} "${top.text.slice(0, 70)}" (${age}d old)`);
-  } else reasons.push('+0 no buying signal yet');
-
-  const title = (lead.title || '').toLowerCase();
-  if (title && hit(title, icp.titles)) { score += 20; reasons.push(`+20 decision-maker title (${lead.title})`); }
-  else if (title) { score += 6; reasons.push(`+6 contact title not in ICP (${lead.title})`); }
-  else reasons.push('+0 no contact title');
-
-  const hay = `${lead.industry || ''} ${lead.company || ''} ${lead.notes || ''} ${signals.map((s) => s.text).join(' ')}`.toLowerCase();
-  if (hit(hay, icp.keywords)) { score += 20; reasons.push('+20 matches ICP keywords'); }
-
-  if (!icp.countries?.length) score += 5;
-  else if (lead.country && hit(lead.country.toLowerCase(), icp.countries)) { score += 10; reasons.push(`+10 target country (${lead.country})`); }
-  else reasons.push('+0 outside target countries');
-
-  if (lead.size && lead.size >= icp.minSize && lead.size <= icp.maxSize) { score += 10; reasons.push(`+10 company size ${lead.size} in range`); }
-  else if (!lead.size) score += 3;
-
-  return { score: Math.min(100, score), reasons };
-}
-
-export const tier = (s) => (s >= 75 ? 'A' : s >= 55 ? 'B' : 'C');
+import { ruleScore, tier } from '../public/rules.js';
+export { ruleScore, tier };
 
 // Optional LLM fit check. Never required; failure just falls back to the rule score.
 export async function llmFit(lead, signals) {

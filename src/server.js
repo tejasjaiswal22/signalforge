@@ -11,6 +11,7 @@ import * as crm from './crm.js';
 import { providers, saveMailbox } from './mail/index.js';
 import * as sequences from './sequences.js';
 import { handleMcp } from './mcp.js';
+import { signalTypes } from '../public/rules.js';
 import { STAGES, upsertLead, validEmail } from './leads.js';
 
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -156,10 +157,12 @@ on('POST', '/api/leads/:id/mx', async (ctx) => {
 on('GET', '/api/discover', async (ctx) => S.discover(ctx.url.searchParams.get('source') || 'hn', ctx.url.searchParams.get('q')));
 on('POST', '/api/discover/import', async (ctx) => {
   let n = 0;
+  const routeNew = S.newLeadRouter();
   for (const it of (ctx.body.items || []).slice(0, 100)) {
     const r = upsertLead({ company: it.company, domain: it.domain }, ctx.user.id, `discover:${it.source || 'web'}`, { allowCrossOwner: ctx.user.role === 'admin' });
     if (r.error) continue;
     S.addSignal(r.id, { kind: it.kind || 'news', text: it.text || it.company, url: it.url, at: it.at });
+    if (r.created) routeNew(r.id, it.kind || 'news');
     await S.scoreLead(r.id, { useLlm: false }); n++;
   }
   return { imported: n };
@@ -173,6 +176,7 @@ on('GET', '/api/deals', async (ctx) => crm.listDeals(ctx.user));
 on('GET', '/api/deals/insights', async (ctx) => crm.dealInsights(ctx.user));
 on('GET', '/api/deals/:id', async (ctx) => crm.dealDetail(ctx.user, ctx.params.id));
 on('POST', '/api/deals', async (ctx) => ({ status: 201, data: crm.createDeal(ctx.user,ctx.body) }));
+on('POST', '/api/deals/:id/notes', async ctx => crm.addDealNote(ctx.user, ctx.params.id, ctx.body));
 on('PATCH', '/api/deals/:id', async (ctx) => crm.patchDeal(ctx.user,ctx.params.id,ctx.body));
 
 // ---------------- sequences + queue ----------------
@@ -277,6 +281,11 @@ on('PUT', '/api/settings/:key', async (ctx) => {
   const k = ctx.params.key;
   if (!(k in DEFAULT_SETTINGS)) throw fail(404, 'Unknown setting');
   const v = ctx.body;
+  if (k === 'routing') {
+    if (Array.isArray(v) || !Object.entries(v).every(([kind,id]) =>
+      signalTypes.includes(kind) && (id === null || (Number.isSafeInteger(id) && get('SELECT id FROM users WHERE id=?', id)))))
+      throw fail(400, 'Choose a supported buying signal and an existing teammate');
+  }
   if (k === 'sending') {
     if (!(v.startHour >= 0 && v.endHour <= 24 && v.startHour < v.endHour)) throw fail(400, 'Invalid sending hours');
     try { new Intl.DateTimeFormat('en-US', { timeZone: v.tz }); } catch { throw fail(400, 'Unknown time zone'); }

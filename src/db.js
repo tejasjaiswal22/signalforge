@@ -93,6 +93,7 @@ export function tx(fn) {
 }
 
 export const DEFAULT_SETTINGS = {
+  routing: {},
   icp: {
     keywords: ['voice ai', 'collections', 'conversational ai', 'saas'],
     titles: ['founder', 'ceo', 'cto', 'head of growth', 'vp sales', 'head of sales', 'gtm', 'revenue'],

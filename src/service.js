@@ -4,6 +4,7 @@ import { scoreLead, tier } from './scoring.js';
 import { addSignal, detectHiring, discover, listSignals } from './signals.js';
 import { enrichLead } from './enrich.js';
 import { enroll, dueQueue, sendStep, skipStep } from './sequences.js';
+import { routedOwner } from '../public/rules.js';
 import { cfg } from './config.js';
 
 export const scope = (u) => (u.role === 'admin' ? { sql: '1=1', args: [] } : { sql: '(owner_id=? OR owner_id IS NULL)', args: [u.id] });
@@ -20,22 +21,40 @@ export function listLeads(u, { stage, q, minScore, limit = 300 } = {}) {
   if (stage) { w.push('stage=?'); a.push(stage); }
   if (minScore) { w.push('score>=?'); a.push(Number(minScore)); }
   if (q) { w.push('(company LIKE ? OR contact_name LIKE ? OR email LIKE ? OR domain LIKE ?)'); a.push(...Array(4).fill(`%${q}%`)); }
-  const rows = all(`SELECT * FROM leads WHERE ${w.join(' AND ')} ORDER BY score DESC, id ASC LIMIT ?`, ...a, Math.min(Number(limit) || 300, 1000));
-  return rows.map((l) => ({ ...l, tier: tier(l.score), signal: get('SELECT text, kind FROM signals WHERE lead_id=? ORDER BY detected_at DESC LIMIT 1', l.id) || null }));
+  const rows = all(`SELECT leads.*, (SELECT json_object('text',text,'kind',kind,'detected_at',detected_at,'url',url)
+      FROM signals WHERE lead_id=leads.id ORDER BY detected_at DESC,id DESC LIMIT 1) latest_signal,
+      (SELECT COALESCE(NULLIF(name,''),email) FROM users WHERE id=leads.owner_id) owner_name
+    FROM leads WHERE ${w.join(' AND ')} ORDER BY score DESC, id ASC LIMIT ?`, ...a, Math.min(Number(limit) || 300, 1000));
+  return rows.map(({latest_signal,...l}) => ({ ...l, tier: tier(l.score), signal: latest_signal ? JSON.parse(latest_signal) : null }));
 }
 
 export function leadDetail(u, id) {
   const l = mustLead(u, id);
   return { ...l, tier: tier(l.score), score_reasons: l.score_reasons ? JSON.parse(l.score_reasons) : [], signals: listSignals(l.id),
+    suppressed: !!l.email && !!get('SELECT 1 FROM suppressions WHERE email=?',l.email.toLowerCase()),
     messages: all('SELECT id,direction,subject,snippet,at FROM messages WHERE lead_id=? ORDER BY at DESC LIMIT 50', l.id),
     enrollments: all('SELECT e.*, s.name sequence_name FROM enrollments e JOIN sequences s ON s.id=e.sequence_id WHERE lead_id=?', l.id),
     activity: all('SELECT kind,text,at FROM activity WHERE lead_id=? ORDER BY at DESC LIMIT 30', l.id) };
+}
+
+// Only new leads are routed automatically. Never steal an existing account on re-import.
+export function newLeadRouter() {
+  const rules = getSetting('routing');
+  const team = Object.values(rules).some(Boolean) ? all('SELECT id,name,email FROM users') : [];
+  return (id,kind) => {
+    const who = routedOwner(rules,kind,team,null);
+    if (!who) return;
+    const owner = team.find(u => u.id === who);
+    run('UPDATE leads SET owner_id=? WHERE id=?', who,id);
+    logActivity(id,null,'routing',kind + ' routed to ' + (owner.name || owner.email));
+  };
 }
 
 export async function createLead(u, input) {
   const r = upsertLead(input, u.id, input.source || 'manual', { allowCrossOwner: u.role === 'admin' });
   if (r.error) throw Object.assign(new Error(r.error), { status: 400 });
   if (input.signal) addSignal(r.id, { kind: input.signal_kind || 'manual', text: input.signal, url: input.signal_url || null });
+  if (r.created && input.signal) newLeadRouter()(r.id, input.signal_kind || 'manual');
   const score = await scoreLead(r.id, { useLlm: false });
   return { ...r, ...score };
 }
@@ -43,6 +62,12 @@ export async function createLead(u, input) {
 const EDITABLE = ['company', 'domain', 'industry', 'size', 'country', 'contact_name', 'first_name', 'title', 'email', 'email_status', 'linkedin', 'phone', 'notes', 'owner_id'];
 export function patchLead(u, id, body) {
   const l = mustLead(u, id);
+  if (u.role === 'admin' && body.owner_id != null && (!Number.isSafeInteger(body.owner_id) || !get('SELECT id FROM users WHERE id=?',body.owner_id)))
+    throw Object.assign(new Error('Choose a current teammate'),{status:400});
+  if ('email' in body) {
+    const next = String(body.email || '').trim().toLowerCase();
+    if (next !== (l.email || '').toLowerCase() && !['invalid','risky'].includes(body.email_status)) body.email_status = 'unknown';
+  }
   const sets = []; const vals = [];
   for (const k of EDITABLE) if (k in body) {
     if (k === 'owner_id' && u.role !== 'admin') continue;
@@ -50,8 +75,11 @@ export function patchLead(u, id, body) {
     if (k === 'email') body[k] = body[k] ? String(body[k]).trim().toLowerCase() : null;
     sets.push(`${k}=?`); vals.push(body[k] === '' ? null : body[k]);
   }
-  if (body.email && body.email !== l.email && !('email_status' in body)) { sets.push('email_status=?'); vals.push('unknown'); }
   if (sets.length) run(`UPDATE leads SET ${sets.join(',')}, updated_at=? WHERE id=?`, ...vals, now(), l.id);
+  if (u.role === 'admin' && 'owner_id' in body && body.owner_id !== l.owner_id) {
+    const assignee = body.owner_id ? get('SELECT name,email FROM users WHERE id=?',body.owner_id) : null;
+    logActivity(l.id,u.id,'routing',assignee ? 'Assigned to ' + (assignee.name || assignee.email) : 'Unassigned');
+  }
   if (body.stage) setStage(l.id, body.stage, u.id);
   return get('SELECT * FROM leads WHERE id=?', l.id);
 }
@@ -65,7 +93,8 @@ export function deleteLead(u, id) {
 }
 
 export async function importLeads(u, csv) {
-  const r = importCsv(csv, u.id, addSignal, { allowCrossOwner: u.role === 'admin' });
+  const r = importCsv(csv, u.id, addSignal, { allowCrossOwner: u.role === 'admin', routeNew: newLeadRouter() });
+  if (!r.ids) return r;
   for (const id of r.ids) await scoreLead(id, { useLlm: false });
   return r;
 }

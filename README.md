@@ -4,6 +4,18 @@ An open-source outbound engine for teams that want signal-based prospecting with
 
 Run locally with one Node process and one SQLite file, or on Vercel with durable SQLite-compatible storage. Requires Node 22.5 or newer.
 
+## Try the interactive workspace
+
+Open [the live demo](https://signalforge-kappa.vercel.app/demo.html?start=1) or visit `/demo.html` for the sample email and password form. That form discards both values. The demo uses fictional teammates and a separate in-tab data store. Edits survive a reload in the same tab. Use **Reset demo** to remove changes and saved demo views. Use sample data only. The demo cannot send mail, access the team API, enrich contacts, or create real users.
+
+- **My work** brings together personal follow-ups, open opportunities, replies and new leads with signals. Due dates use your browser's local calendar. The lead widgets include unassigned leads.
+- **Routing** lets admins assign new leads to a teammate by signal type. A new record without a matching rule stays with its creator. Reimports keep existing owners. The lead owner is suggested for the deal handoff and can be changed.
+- **Leads** supports search, fit and verification filters, CSV import/export and sequence previews using the lead's context. Use **Create / hand off deal** from a lead to carry over the original signal. Team saved views stay in that browser. Lead views cover the top 1,000 visible leads by fit.
+- **Deals** supports board and table views, drag and drop, owner filters, notes and overdue or unscheduled next steps. A stale deal has gone 14 days without a deal update. A past close date is tracked separately. The owner or an admin can edit a deal or log a note.
+- **Reports** shows pipeline, wins and outcomes by buying signal. Unknown amounts do not contribute to totals. Amounts stay in their original currencies. Win rate is wins divided by all closed deals. The monthly figure includes open deals expected to close from today through month-end.
+
+The team workspace still uses the protected owner setup described below. Team routing starts empty. No mailbox or paid enrichment provider is required for CRM features.
+
 ## What it does
 
 | Stage | What happens |
