@@ -143,7 +143,7 @@ on('DELETE', '/api/keys/:id', async (ctx) => { run('DELETE FROM api_keys WHERE i
 // ---------------- leads ----------------
 on('GET', '/api/leads', async (ctx) => S.listLeads(ctx.user, Object.fromEntries(ctx.url.searchParams)));
 on('POST', '/api/leads', async (ctx) => S.createLead(ctx.user, ctx.body));
-on('POST', '/api/leads/import', async (ctx) => S.importLeads(ctx.user, ctx.body.csv));
+on('POST', '/api/leads/import', async (ctx) => S.importLeads(ctx.user, ctx.body.csv,ctx.body.skipMatches===true));
 on('POST', '/api/leads/rescore', async (ctx) => S.rescoreAll(ctx.user, { useLlm: !!ctx.body.ai }));
 on('GET', '/api/leads/:id', async (ctx) => S.leadDetail(ctx.user, ctx.params.id));
 on('PATCH', '/api/leads/:id', async (ctx) => { const r = S.patchLead(ctx.user, ctx.params.id, ctx.body); await S.scoreLead(r.id, { useLlm: false }); return S.leadDetail(ctx.user, r.id); });
@@ -207,7 +207,8 @@ function validateSteps(steps) {
   if ((steps[0].channel || 'email') === 'email' && !String(steps[0].subject || '').trim()) throw fail(400, 'Step 1 needs a subject');
   return steps.map((s) => ({ day: Number(s.day ?? 0), channel: s.channel || 'email', subject: s.subject || '', body: s.body, note: s.note || '' }));
 }
-on('GET', '/api/sequences', async () => all('SELECT * FROM sequences ORDER BY id').map((s) => ({ ...s, steps: JSON.parse(s.steps), active: get("SELECT count(*) n FROM enrollments WHERE sequence_id=? AND status='active'", s.id).n })));
+const listSequences = () => all('SELECT * FROM sequences ORDER BY id').map((s) => ({ ...s, steps: JSON.parse(s.steps), active: get("SELECT count(*) n FROM enrollments WHERE sequence_id=? AND status='active'", s.id).n }));
+on('GET','/api/sequences',listSequences);
 on('POST', '/api/sequences', async (ctx) => {
   const steps = validateSteps(ctx.body.steps);
   if (!String(ctx.body.name || '').trim()) throw fail(400, 'Name required');
@@ -290,7 +291,8 @@ for (const [name, mod, key] of [['google', providers.gmail, 'google'], ['outlook
 }
 
 // ---------------- settings, stats, misc ----------------
-on('GET', '/api/settings', async () => Object.fromEntries(Object.keys(DEFAULT_SETTINGS).map((k) => [k, getSetting(k)])));
+const settings = () => Object.fromEntries(Object.keys(DEFAULT_SETTINGS).map(k=>[k,getSetting(k)]));
+on('GET','/api/settings',settings);
 on('PUT', '/api/settings/:key', async (ctx) => {
   const k = ctx.params.key;
   if (!(k in DEFAULT_SETTINGS)) throw fail(404, 'Unknown setting');
@@ -309,10 +311,26 @@ on('PUT', '/api/settings/:key', async (ctx) => {
 on('GET', '/api/stats', async (ctx) => S.stats(ctx.user));
 on('GET', '/api/status', async (ctx) => S.setupStatus(ctx.user));
 on('GET', '/api/stages', async () => STAGES);
-on('GET', '/api/activity', async (ctx) => {
+function recentActivity(ctx) {
   const sc = S.scope(ctx.user);
   return all(`SELECT a.kind,a.text,a.at,a.lead_id,l.company FROM activity a LEFT JOIN leads l ON l.id=a.lead_id WHERE (a.lead_id IS NULL OR ${sc.sql.replace(/owner_id/g, 'l.owner_id')}) ORDER BY a.at DESC LIMIT 80`, ...sc.args);
-});
+}
+on('GET','/api/activity',recentActivity);
+// One consistent, permission-scoped read of the private workspace on startup.
+const workspaceOnly = (method,path,fn,opts) => on(method,path,ctx=>{
+  if(!ctx.user.space) throw fail(403,'Private workspace required');
+  return fn(ctx);
+},opts);
+workspaceOnly('GET','/api/overview',ctx=>({
+  accounts:crm.listAccounts(ctx.user,'',true), leads:S.listLeads(ctx.user,{},true), deals:crm.listDeals(ctx.user), team:crm.listTeam(),
+  stats:S.stats(ctx.user), activity:recentActivity(ctx), storage:ctx.storage,
+  sequences:listSequences(), settings:settings(), tasks:crm.tasks(ctx.user)
+}));
+workspaceOnly('GET','/api/tasks',ctx=>crm.tasks(ctx.user));
+workspaceOnly('POST','/api/tasks',ctx=>crm.saveTask(ctx.user,null,ctx.body));
+workspaceOnly('PATCH','/api/tasks/:id',ctx=>crm.saveTask(ctx.user,ctx.params.id,ctx.body));
+workspaceOnly('POST','/api/leads/bulk',ctx=>S.bulkLeads(ctx.user,ctx.body));
+workspaceOnly('GET','/api/workspaces/export',()=>{}, {admin:true});
 on('GET', '/api/suppressions', async () => all('SELECT * FROM suppressions ORDER BY at DESC LIMIT 500'), { admin: true });
 on('POST', '/mcp', async (ctx) => {
   const msgs = Array.isArray(ctx.body) ? ctx.body : [ctx.body];
@@ -357,6 +375,9 @@ export async function handleRequest(req, res) {
         // CSRF guard for cookie sessions: state-changing requests must carry our custom header.
         if (a.via === 'cookie' && req.method !== 'GET' && req.headers['x-sf'] !== '1') throw fail(403, 'Missing X-SF header');
         user = a.user;
+        const expected=req.headers['x-sf-member'];
+        if(expected && expected!==(user.space?'workspace-':'outbound-')+user.id)
+          throw fail(401,'Your signed-in account changed. Reload this page.');
         if (route.admin && user.role !== 'admin') throw fail(403, 'Admins only');
       }
       let body = {};

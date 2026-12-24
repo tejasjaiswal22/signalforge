@@ -1,10 +1,11 @@
 import { all, get, run, now, tx, logActivity, getSetting } from './db.js';
-import { upsertLead, setStage, importCsv, checkMx, STAGES } from './leads.js';
+import { employeeCount, suppress, upsertLead, setStage, importCsv, checkMx, STAGES } from './leads.js';
 import { scoreLead, tier } from './scoring.js';
 import { addSignal, detectHiring, discover, listSignals } from './signals.js';
 import { enrichLead } from './enrich.js';
 import { enroll, dueQueue, sendStep, skipStep } from './sequences.js';
-import { routedOwner } from '../public/rules.js';
+import { emailKey, routedOwner } from '../public/rules.js';
+import { fail } from './errors.js';
 import { cfg } from './config.js';
 
 export const scope = (u) => (u.role === 'admin' ? { sql: '1=1', args: [] } : { sql: '(owner_id=? OR owner_id IS NULL)', args: [u.id] });
@@ -16,22 +17,33 @@ export function mustLead(u, id) {
   return l;
 }
 
-export function listLeads(u, { stage, q, minScore, limit = 300 } = {}) {
+export function listLeads(u, { stage, q, minScore, limit = 300, offset = 0 } = {}, complete = false) {
   const s = scope(u); const w = [s.sql]; const a = [...s.args];
   if (stage) { w.push('stage=?'); a.push(stage); }
   if (minScore) { w.push('score>=?'); a.push(Number(minScore)); }
   if (q) { w.push('(company LIKE ? OR contact_name LIKE ? OR email LIKE ? OR domain LIKE ?)'); a.push(...Array(4).fill(`%${q}%`)); }
-  const rows = all(`SELECT leads.*, (SELECT json_object('text',text,'kind',kind,'detected_at',detected_at,'url',url)
+  const rows = all(`SELECT leads.*, EXISTS(SELECT 1 FROM suppressions WHERE email=lower(leads.email)) suppressed, (SELECT json_object('text',text,'kind',kind,'detected_at',detected_at,'url',url)
       FROM signals WHERE lead_id=leads.id ORDER BY detected_at DESC,id DESC LIMIT 1) latest_signal,
       (SELECT COALESCE(NULLIF(name,''),email) FROM users WHERE id=leads.owner_id) owner_name
-    FROM leads WHERE ${w.join(' AND ')} ORDER BY score DESC, id ASC LIMIT ?`, ...a, Math.min(Number(limit) || 300, 1000));
-  return rows.map(({latest_signal,...l}) => ({ ...l, tier: tier(l.score), signal: latest_signal ? JSON.parse(latest_signal) : null }));
+    FROM leads WHERE ${w.join(' AND ')} ORDER BY score DESC, id ASC LIMIT ? OFFSET ?`, ...a,
+      complete ? -1 : Math.max(1,Math.min(Math.trunc(Number(limit)) || 300,1000)),
+      Number.isSafeInteger(Number(offset)) ? Math.max(0,Number(offset)) : 0);
+  const checks=workspaceChecks(u);
+  return rows.map(({latest_signal,...l}) => ({ ...l, suppressed:!!l.suppressed,...checks(l), tier: tier(l.score), signal: latest_signal ? JSON.parse(latest_signal) : null }));
+}
+
+function workspaceChecks(u) {
+  if(!u.space) return ()=>({});
+  const deals=new Set(all('SELECT DISTINCT source_lead_id id FROM crm_deals WHERE source_lead_id IS NOT NULL').map(r=>r.id));
+  const blocked=new Set(all("SELECT email FROM suppressions UNION SELECT email FROM leads WHERE stage='unsubscribed' AND email IS NOT NULL").map(r=>emailKey(r.email)).filter(Boolean));
+  return lead=>({has_deal:deals.has(lead.id),suppressed:blocked.has(emailKey(lead.email))});
 }
 
 export function leadDetail(u, id) {
   const l = mustLead(u, id);
   return { ...l, tier: tier(l.score), score_reasons: l.score_reasons ? JSON.parse(l.score_reasons) : [], signals: listSignals(l.id),
     suppressed: !!l.email && !!get('SELECT 1 FROM suppressions WHERE email=?',l.email.toLowerCase()),
+    ...workspaceChecks(u)(l),
     messages: all('SELECT id,direction,subject,snippet,at FROM messages WHERE lead_id=? ORDER BY at DESC LIMIT 50', l.id),
     enrollments: all('SELECT e.*, s.name sequence_name FROM enrollments e JOIN sequences s ON s.id=e.sequence_id WHERE lead_id=?', l.id),
     activity: all('SELECT kind,text,at FROM activity WHERE lead_id=? ORDER BY at DESC LIMIT 30', l.id) };
@@ -68,6 +80,12 @@ export function patchLead(u, id, body) {
     const next = String(body.email || '').trim().toLowerCase();
     if (next !== (l.email || '').toLowerCase() && !['invalid','risky'].includes(body.email_status)) body.email_status = 'unknown';
   }
+  if(u.space && 'size' in body && String(body.size??'').trim()){
+    body.size=employeeCount(body.size);
+    if(!body.size) throw fail(400,'Enter a positive whole number of employees');
+  }
+  if(u.space && 'contact_name' in body && !('first_name' in body) && body.contact_name!==l.contact_name)
+    body.first_name=String(body.contact_name||'').trim().split(/\s+/)[0];
   const sets = []; const vals = [];
   for (const k of EDITABLE) if (k in body) {
     if (k === 'owner_id' && u.role !== 'admin') continue;
@@ -80,7 +98,15 @@ export function patchLead(u, id, body) {
     const assignee = body.owner_id ? get('SELECT name,email FROM users WHERE id=?',body.owner_id) : null;
     logActivity(l.id,u.id,'routing',assignee ? 'Assigned to ' + (assignee.name || assignee.email) : 'Unassigned');
   }
-  if (body.stage) setStage(l.id, body.stage, u.id);
+  if (body.stage) {
+    if(u.space && l.stage==='unsubscribed' && body.stage!=='unsubscribed')
+      throw fail(409,'Opted-out leads must stay unsubscribed');
+    setStage(l.id, body.stage, u.id);
+    if(u.space && body.stage==='unsubscribed'){
+      suppress(l.email,'unsubscribed');
+      if(body.email && body.email!==l.email) suppress(body.email,'unsubscribed');
+    }
+  }
   return get('SELECT * FROM leads WHERE id=?', l.id);
 }
 
@@ -92,8 +118,8 @@ export function deleteLead(u, id) {
   });
 }
 
-export async function importLeads(u, csv) {
-  const r = importCsv(csv, u.id, addSignal, { allowCrossOwner: u.role === 'admin', routeNew: newLeadRouter() });
+export async function importLeads(u, csv, skipMatches=false) {
+  const r = importCsv(csv, u.id, addSignal, { skipMatches, allowCrossOwner: u.role === 'admin', routeNew: newLeadRouter() });
   if (!r.ids) return r;
   for (const id of r.ids) await scoreLead(id, { useLlm: false });
   return r;
@@ -138,3 +164,20 @@ export function setupStatus(u) {
 }
 
 export { addSignal, detectHiring, discover, enrichLead, enroll, dueQueue, sendStep, skipStep, scoreLead, checkMx, logActivity };
+
+// A single private workspace write, with no enrollment or provider side effects.
+export function bulkLeads(user,{ids,stage,owner_id}) {
+  if(!Array.isArray(ids) || !ids.length || ids.length>100 || new Set(ids).size!==ids.length ||
+    !ids.every(id=>Number.isSafeInteger(id) && id>0)) throw fail(400,'Select 1 to 100 different leads');
+  if((stage===undefined)===(owner_id===undefined)) throw fail(400,'Choose one change');
+  if(stage!==undefined && !['new','contacted','replied','meeting','won','lost'].includes(stage))
+    throw fail(400,'Choose a manual stage');
+  if(owner_id!==undefined && user.role!=='admin') throw fail(403,'Only admins can assign leads');
+  return tx(()=>{
+    const rows=ids.map(id=>mustLead(user,id));
+    if(stage && rows.some(l=>l.stage==='unsubscribed')) throw fail(409,'Deselect opted-out leads first');
+    const changes=rows.filter(l=>stage ? l.stage!==stage : l.owner_id!==owner_id);
+    for(const row of changes) patchLead(user,row.id,stage?{stage}:{owner_id});
+    return {changed:changes.length};
+  });
+}

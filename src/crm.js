@@ -158,7 +158,7 @@ export function patchDeal(u, id, body) {
 }
 export const listTeam = () => all("SELECT id,name,email FROM users ORDER BY COALESCE(NULLIF(name,''),email),id");
 
-export function listAccounts(u, q) {
+export function listAccounts(u, q, complete=false) {
   const l = leadAccess(u), d = dealAccess(u);
   const term = String(q || '').trim().slice(0,160);
   return all(`SELECT a.id,a.name,a.domain,COALESCE(lc.n,0) contact_count,COALESCE(dc.n,0) deal_count
@@ -168,7 +168,7 @@ export function listAccounts(u, q) {
     LEFT JOIN (SELECT d.account_id,count(*)n FROM crm_deals d WHERE ${d.sql} GROUP BY d.account_id) dc ON dc.account_id=a.id
     WHERE (lc.account_id IS NOT NULL OR dc.account_id IS NOT NULL)
       AND (?='' OR a.name LIKE ? OR a.domain LIKE ?)
-    ORDER BY a.name COLLATE NOCASE,a.id LIMIT 200`,...l.args,...d.args,term,`%${term}%`,`%${term}%`);
+    ORDER BY a.name COLLATE NOCASE,a.id LIMIT ?`,...l.args,...d.args,term,`%${term}%`,`%${term}%`,complete?-1:200);
 }
 export function accountDetail(u, id) {
   const l = leadAccess(u), d = dealAccess(u);
@@ -188,4 +188,54 @@ export function accountDetail(u, id) {
   return { ...a, contacts, signals: signals.sort((a,b) => b.detected_at-a.detected_at).slice(0,100), deals,
     activity:all(`SELECT e.kind,e.text,e.at FROM activity e JOIN crm_lead_links x ON x.lead_id=e.lead_id
       JOIN leads l ON l.id=x.lead_id WHERE x.account_id=? AND ${l.sql} ORDER BY e.at DESC,e.id DESC LIMIT 30`,id,...l.args) };
+}
+
+// Recheck access to the linked record on every read, including after a handoff.
+export function tasks(u,id=null) {
+  const admin=u.role==='admin';
+  const where=admin ? '1=1' : '(t.owner_id=? AND (t.lead_id IS NULL OR l.owner_id IS NULL OR l.owner_id=?) AND (t.deal_id IS NULL OR d.owner_id=? OR d.created_by=?))';
+  const args=admin?[]:[u.id,u.id,u.id,u.id];
+  if(id!==null) args.push(Number(id));
+  return all(`SELECT t.*, COALESCE(NULLIF(o.name,''),o.email) owner_name,
+    COALESCE(d.title,NULLIF(l.company,''),NULLIF(l.contact_name,''),l.domain,l.email) linked_name
+    FROM crm_tasks t JOIN users o ON o.id=t.owner_id
+    LEFT JOIN leads l ON l.id=t.lead_id LEFT JOIN crm_deals d ON d.id=t.deal_id
+    WHERE ${where} ${id===null?'':'AND t.id=?'} ORDER BY t.completed_at IS NOT NULL,t.due,t.id`,...args);
+}
+export function saveTask(u,id,body) {
+  const old=id===null?null:tasks(u,id)[0];
+  if(id!==null && !old) throw fail(404,'Task not found');
+  if(old && ('lead_id' in body || 'deal_id' in body)) throw fail(400,'Task links cannot be changed');
+  const pick=key=>Object.hasOwn(body,key)?body[key]:old?.[key];
+  const title=text(pick('title'),200,'Task',true);
+  const due=date(pick('due'),'Due date');
+  if(!due) throw fail(400,'Choose a due date');
+  if('done' in body && typeof body.done!=='boolean') throw fail(400,'Choose open or done');
+  const owner=pick('owner_id')??u.id;
+  if(u.role!=='admin' && owner!==u.id) throw fail(403,'Only admins can assign to a teammate');
+  const assignee=Number.isSafeInteger(owner) && get('SELECT id,role FROM users WHERE id=?',owner);
+  if(!assignee) throw fail(400,'Choose a current teammate');
+  const lead=pick('lead_id')??null, deal=pick('deal_id')??null;
+  if((lead!==null && deal!==null) || [lead,deal].some(k=>k!==null && (!Number.isSafeInteger(k) || k<=0)))
+    throw fail(400,'Choose one lead or deal');
+  if(lead) mustLead(u,lead);
+  if(deal) mustDeal(u,deal);
+  try {
+    if(lead) mustLead(assignee,lead);
+    if(deal) mustDeal(assignee,deal);
+  } catch (e) {
+    if(e.status!==404) throw e;
+    throw fail(400,'Assign this task to someone with access to the linked record');
+  }
+  const at=now(), completed=body.done===true?(old?.completed_at||at):body.done===false?null:old?.completed_at??null;
+  if(old) {
+    run('UPDATE crm_tasks SET title=?,owner_id=?,due=?,completed_at=?,updated_at=? WHERE id=?',title,owner,due,completed,at,old.id);
+  } else {
+    id=Number(run(`INSERT INTO crm_tasks(title,owner_id,created_by,due,lead_id,deal_id,completed_at,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?)`,title,owner,u.id,due,lead,deal,completed,at,at).lastInsertRowid);
+  }
+  const event=!old?'Created':completed&&!old.completed_at?'Completed':!completed&&old.completed_at?'Reopened':'Updated';
+  if(deal) change(deal,u,'task',event+' task · '+title,at);
+  if(lead) run('INSERT INTO activity(lead_id,user_id,kind,text,at) VALUES(?,?,?,?,?)',lead,u.id,'task',event+' task · '+title,at);
+  return tasks(u,id)[0];
 }
