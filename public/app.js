@@ -27,9 +27,36 @@ const put = (el, ...a) => el.append(...kids(a));
 const fill = (el, ...a) => el.replaceChildren(...kids(a));
 const svgLogo = () => { const d = document.createElement('div'); d.innerHTML = '<svg viewBox="0 0 32 32"><path d="M9 20l5-8 4 5 5-9"/></svg>'; return d.firstChild; };
 
-async function api(method, path, body) {
+// Cache only the active user's in-memory read, sharing in-flight requests.
+let snapshot;
+const overviewPaths = new Map(['deals','activity','team','stats','settings','sequences','tasks'].map(k=>['/api/'+k,k]));
+overviewPaths.set('/api/leads?limit=1000','leads');
+async function overview() {
+  if (!snapshot || snapshot.user!==S.user || Date.now()-snapshot.at>15000) {
+    const read={user:S.user,at:Date.now()};
+    snapshot=read;
+    read.result=request('GET','/api/overview').then(data=>{
+      if(snapshot===read){
+        S.seqs=data.sequences; S.senderName=data.settings.sender?.name;
+        if (data.tasks) taskBadge(data.tasks);
+      }
+      return data;
+    }).catch(err=>{if(snapshot===read) snapshot=null;throw err;});
+  }
+  return snapshot.result;
+}
+async function api(method,path,body) {
+  if (method==='GET' && S.user?.workspace && overviewPaths.has(path))
+    return (await overview())[overviewPaths.get(path)];
+  if (method!=='GET') snapshot=null;
+  try { return await request(method,path,body); }
+  finally { if(method!=='GET') snapshot=null; }
+}
+async function request(method, path, body) {
   if (demo) return demoApi(method,path,body);
-  const r = await fetch(path, { method, headers: { 'content-type': 'application/json', 'x-sf': '1' }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const headers={'content-type':'application/json','x-sf':'1'};
+  if(S.user) headers['x-sf-member']=(S.user.workspace?'workspace-':'outbound-')+S.user.id;
+  const r = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   const t = await r.text(); let d = null; try { d = t ? JSON.parse(t) : null; } catch { d = t; }
   if (!r.ok) { if (r.status === 401 && S.user) { S.user = null; boot(); } throw new Error((d && d.error) || `Request failed (${r.status})`); }
   return d;
@@ -49,7 +76,10 @@ const STAGES = ['new', 'sequenced', 'contacted', 'replied', 'meeting', 'won', 'l
 
 // ---------------- boot + auth ----------------
 async function boot() {
-  const app = $('#app'); app.replaceChildren();
+  snapshot=null; S.user=null; S.status=null; S.seqs=[]; S.senderName='';
+  document.querySelectorAll('.drawer,.drawer-bg').forEach(el=>el.remove());
+  const app = $('#app');
+  fill(app,h('div',{class:'login',role:'status'},h('div',{class:'brand'},h('i',null,svgLogo()),'SignalForge'),h('p',{class:'muted'},'Loading workspace…')));
   try {
     rules = await import('./rules.js');
     if (demo && !demoApi) {
@@ -65,11 +95,17 @@ async function boot() {
   }
 }
 async function enter(app) {
-  try { S.user = (await api('GET', '/api/me')).user; } catch { S.user = null; }
+  S.user = (await api('GET','/api/me')).user;
   if (!S.user) {
     try { await authScreen(); }
     catch (err) { put(app, h('div', { class: 'login' }, h('h1', null, 'SignalForge'), h('div', { class: 'notice err' }, err.message),
       h('button',{ class:'btn',onclick:boot },'Retry'))); }
+    return;
+  }
+  if(S.user.workspace){
+    S.status={mailboxes:[],providers:{},intelligence:{},next:[],sending:{autoSend:false}};
+    const {tasks}=await overview();
+    shell(); taskBadge(tasks); route();
     return;
   }
   const [status, seqs, cfg] = await Promise.all([api('GET', '/api/status'), api('GET', '/api/sequences'), api('GET','/api/settings')]);
@@ -80,6 +116,7 @@ async function enter(app) {
 
 async function authScreen() {
   const { needsSetup,setupTokenRequired } = await api('GET', '/api/bootstrap');
+  $('#app').replaceChildren();
   const labelField = (label, input) => h('div', { class: 'f' }, h('label', { for:input.id }, label), input);
   const title = needsSetup ? 'Set up your workspace' : 'Welcome back';
   const brand = h('div', { class:'brand', style:'padding-left:0' }, h('i',null,svgLogo()), 'SignalForge');
@@ -142,14 +179,17 @@ async function authScreen() {
 }
 
 function canView(key) {
+  if(key==='tasks') return !!S.user?.workspace;
   if(demo && key==='settings') return false;
   return !(demo || S.user?.workspace) || !['discover','queue'].includes(key);
 }
 function shell() {
-  const nav = [['work', 'My work'], ['dashboard', 'Reports'], ['leads', 'Leads'], ['accounts', 'Accounts'], ['deals', 'Deals'], ['discover', 'Discover'], ['queue', 'Queue'], ['sequences', 'Sequences'], ['activity', 'Activity'], ['routing', 'Routing'], ['settings', 'Settings']].filter(([key])=>canView(key));
+  const nav = [['work', 'My work'], ['tasks','Tasks'], ['dashboard', 'Reports'], ['leads', 'Leads'], ['accounts', 'Accounts'], ['deals', 'Deals'], ['discover', 'Discover'], ['queue', 'Queue'], ['sequences', 'Sequences'], ['activity', 'Activity'], ['routing', 'Routing'], ['settings', 'Settings']].filter(([key])=>canView(key));
   $('#app').replaceChildren(h('div', { class: 'shell' },
     h('aside', { class: 'side' }, h('div', { class: 'brand' }, h('i', null, svgLogo()), 'SignalForge'),
-      h('nav', { class: 'nav' }, nav.map(([k, l]) => h('a', { href: `#/${k}`, 'data-k': k }, navIcon(k), h('span',{class:'grow'},l), k === 'queue' ? h('span', { class: 'badge', id: 'qbadge', hidden: true }) : null))),
+      S.user.workspace && h('button',{class:'btn quick-search',title:'Search workspace (Ctrl or ⌘ + K)',onclick:e=>run(e.currentTarget,quickSearch)},
+        'Search',h('kbd',null,'Ctrl K')),
+      h('nav', { class: 'nav' }, nav.map(([k, l]) => h('a', { href: `#/${k}`, 'data-k': k }, navIcon(k), h('span',{class:'grow'},l), k==='tasks' ? h('span',{class:'badge',id:'tbadge',hidden:true}) : k === 'queue' ? h('span', { class: 'badge', id: 'qbadge', hidden: true }) : null))),
       h('div', { class: 'me' }, h('b', null, S.user.name || S.user.email), h('div', null, demo?'Demo · This tab only':S.user.role),
         h('button', { class:'btn sm', style:'margin-top:8px', onclick:async()=>{
           if (demo && !confirm('Reset all sample data in this tab?')) return;
@@ -162,7 +202,7 @@ function shell() {
   if (!demo && location.hash && !location.hash.startsWith('#/work')) api('GET', '/api/stats').then((s) => { const b = $('#qbadge'); if (b && s.queueDue) { b.textContent = s.queueDue; b.hidden = false; } }).catch(() => {});
 }
 
-const views = { work:(...args)=>myWork(...args), routing:(...args)=>routingView(...args), dashboard, leads, accounts, deals, discover, queue, sequences, activity, settings };
+const views = { tasks:(...args)=>tasksView(...args), work:(...args)=>myWork(...args), routing:(...args)=>routingView(...args), dashboard, leads, accounts, deals, discover, queue, sequences, activity, settings };
 function route() {
   const [, k = 'work', qs] = location.hash.match(/^#\/([a-z]+)(?:\?(.*))?/) || [];
   document.querySelectorAll('.nav a').forEach((a) => a.classList.toggle('on', a.dataset.k === k));
@@ -177,7 +217,7 @@ const head = (title, sub, ...actions) => h('div', { class: 'head' }, h('div', nu
 // ---------------- dashboard ----------------
 async function dashboard(m) {
   const [s, act, rows] = await Promise.all([api('GET', '/api/stats'), api('GET', '/api/activity'), api('GET','/api/deals')]);
-  put(m,head('Reports','Pipeline value and outcomes by original buying signal.'),pipelineStats(rows),signalReport(rows));
+  put(m,head('Reports','Pipeline value and outcomes by original buying signal.'),pipelineStats(rows),signalReport(rows),S.user.workspace && teamReport(await overview()));
   const st = S.status; const max = Math.max(1, ...Object.values(s.leadsByStage));
   put(m, head('Outbound', demo?'Sample lead stages and activity.':S.user.workspace?'Lead stages and recent activity.':'Email metrics cover the last 30 days.'),
     !demo && !S.user.workspace && (st.next.length > 1 || !st.mailboxes.length) ? h('div', { class: 'card', style: 'margin-bottom:14px' }, h('h2', null, 'Get set up'),
@@ -192,23 +232,25 @@ const feed = (rows) => h('div', { class: 'tl' }, rows.map((a) => h('div', null, 
 
 // ---------------- leads ----------------
 async function leads(m,qs) {
-  let rows=[], active=[], generation=0;
-  const out=h('div'), info=h('p',{class:'small muted'});
+  let rows=[], active=[], generation=0, page=0, last='';
+  const selected=new Set();
+  const out=h('div'), info=h('div',{class:'row section small muted'});
   async function load() {
     const n=++generation;
     const result=await api('GET','/api/leads?limit=1000');
     if (n!==generation || !m.isConnected) return;
-    rows=result; f.render();
+    rows=result; selected.clear(); f.render();
   }
   const exportButton=h('button',{class:'btn',onclick:()=>downloadCsv('leads',[
-    ['Company','Domain','Name','Title','Email','Email Status','LinkedIn','Signal Type','Signal','Signal URL','Owner','Score','Stage','Notes'],
-    ...active.map(l=>[l.company,l.domain,l.contact_name,l.title,l.email,l.email_status,l.linkedin,l.signal?.kind,l.signal?.text,l.signal?.url,l.owner_name,l.score,l.stage,l.notes])
+    ['Company','Domain','Name','Title','Email','Email Status','LinkedIn','Signal Type','Signal','Signal URL','Owner','Score','Stage','Notes','Phone','Country','Industry','Employees','Outreach check'],
+    ...active.map(l=>[l.company,l.domain,l.contact_name,l.title,l.email,l.email_status,l.linkedin,l.signal?.kind,l.signal?.text,l.signal?.url,l.owner_name,l.score,l.stage,l.notes,l.phone,l.country,l.industry,l.size,rules.readiness(l)[1]])
   ])},'Export CSV');
   put(m,head('Leads','Ranked by fit. Open a lead to preview copy or hand off a deal.',
     h('button',{class:'btn',onclick:e=>run(e.target,async()=>{await api('POST','/api/leads/rescore',{});await load();},'Fit scores refreshed')},'Rescore all'),
     exportButton,h('button',{class:'btn',onclick:importDialog},'Import CSV'),h('button',{class:'btn pri',onclick:()=>addLeadDialog(()=>route())},'+ Add lead')));
   const team=await api('GET','/api/team');
   const f=filters(m,qs,{
+    ...(S.user.workspace?{ready:choice(qs,'ready','Outreach readiness',[['','Outreach checks'],['ready','Ready to review'],['verify','Check address'],['signal','Missing signal'],['details','Missing details'],['blocked','Opted out'],['active','Already in pipeline']])}:{}),
     stage:choice(qs,'stage','Lead stage',[['','All stages'],...STAGES.map(s=>[s,stageName(s)])]),
     status:choice(qs,'status','Email status',[['','All emails'],['verified','Verified'],['check','Needs verification'],['missing','No email'],['risky','Risky'],['invalid','Invalid']]),
     signal:choice(qs,'signal','Signal type',[['','All signals'],...rules.signalTypes.map(k=>[k,stageName(k)]),['none','No signal']]),
@@ -219,13 +261,39 @@ async function leads(m,qs) {
       (!opts.signal || (l.signal?.kind||'none')===opts.signal) &&
       (owned(l,opts.owner) || (opts.owner==='mine' && l.owner_id==null)) &&
       (!opts.status || (opts.status==='check' ? (!l.email || l.email_status!=='verified') : opts.status===(l.email?l.email_status:'missing'))) &&
-      includesText(opts.q,l.company,l.contact_name,l.email,l.domain,l.title,l.signal?.text));
+      (!opts.ready || rules.readiness(l)[0]===opts.ready) &&
+      includesText(opts.q,l.company,l.contact_name,l.email,l.domain,l.title,l.signal?.text,l.notes,l.phone,l.industry,l.country));
     exportButton.disabled=!active.length;
-    info.textContent=active.length+' of '+rows.length+' leads'+(rows.length>=1000?' · Showing the top 1,000 by fit':'');
+    const signature=JSON.stringify(opts);
+    if(signature!==last){page=0;last=signature;selected.clear();}
+    const pages=Math.max(1,Math.ceil(active.length/50));
+    page=Math.min(page,pages-1);
+    const visible=active.slice(page*50,page*50+50);
+    const next=(label,diff)=>h('button',{class:'btn sm',disabled:page+diff<0||page+diff>=pages,
+      onclick:()=>{page+=diff;f.render();}},label);
+    fill(info,h('span',{class:'grow'},active.length+' of '+rows.length+' leads'+
+      (!S.user.workspace&&rows.length>=1000?' · Top 1,000 by fit':'')),
+      pages>1 && [next('Previous',-1),'Page '+(page+1)+' of '+pages,next('Next',1)]);
     if(!active.length) return fill(out,h('div',{class:'card empty'},h('b',null,'No matching leads'),'Clear filters, import a CSV or add a lead.'));
-    fill(out,table(['Fit','Company','Contact','Email','Latest signal','Owner','Stage'],active.map(l=>[
-      scoreEl(l),h('button',{class:'text-btn',onclick:()=>leadDrawer(l.id,load)},l.company||l.domain||l.email),
-      [l.contact_name||'—',h('div',{class:'muted small'},l.title)],l.email?[l.email,' ',pill(l.email_status,l.email_status)]:'—',
+    const toggle=(id,yes)=>{if(yes) selected.add(id);else selected.delete(id);};
+    const all=h('input',{type:'checkbox','aria-label':'Select page',checked:visible.every(l=>selected.has(l.id)),onchange:e=>{
+      if(e.target.checked && new Set([...selected,...visible.map(l=>l.id)]).size>100) toast('Select up to 100 leads at a time.',true);
+      else visible.forEach(l=>toggle(l.id,e.target.checked));
+      f.render();
+    }});
+    all.indeterminate=!all.checked && visible.some(l=>selected.has(l.id));
+    const check=l=>h('input',{type:'checkbox','aria-label':'Select '+(l.company||l.email||l.domain),checked:selected.has(l.id),
+      onchange:e=>{
+        if(e.target.checked && selected.size>=100) toast('Select up to 100 leads at a time.',true);
+        else toggle(l.id,e.target.checked);
+        f.render();
+      }});
+    const multi=!!S.user.workspace;
+    fill(out,multi && selected.size>0 && bulkBar(selected,team,async()=>{selected.clear();await load();},f.render),
+      table([...(multi?[all]:[]),'Fit','Company','Contact','Email','Latest signal','Owner','Stage'],visible.map(l=>[
+      ...(multi?[check(l)]:[]),scoreEl(l),h('button',{class:'text-btn',onclick:()=>leadDrawer(l.id,load)},l.company||l.domain||l.email),
+      [l.contact_name||'—',h('div',{class:'muted small'},l.title)],multi?[l.email||'—',h('div',null,readinessPill(l))]:
+        l.email?[l.email,' ',pill(l.email_status,l.email_status)]:'—',
       l.signal?h('div',{class:'lead-signal'},pill(l.signal.kind),' ',l.signal.text):'—',l.owner_name||'Unassigned',pill(l.stage)
     ])));
   });
@@ -236,6 +304,9 @@ function modal(title, content, wide) {
   const bg = h('div', { class: 'drawer-bg', onclick: () => close() });
   const box = h('div', { class: 'drawer', style: wide ? 'width:min(760px,100vw)' : '' }, h('div', { class: 'row', style: 'margin-bottom:14px' }, h('h1', { class: 'grow' }, title), h('button', { class: 'btn sm', onclick: () => close() }, 'Close')), content);
   const close = () => { bg.remove(); box.remove(); };
+  const layer=document.querySelectorAll('.drawer').length*2;
+  bg.style.zIndex=20+layer; box.style.zIndex=21+layer;
+  box.setAttribute('role','dialog');box.setAttribute('aria-label',title);
   document.body.append(bg, box); return close;
 }
 
@@ -243,12 +314,15 @@ function addLeadDialog(done) {
   const f = {}; const inp = (k, l, ph) => (f[k] = h('input', { placeholder: ph || '' }), field(l, f[k]));
   const close = modal('Add lead', h('div', null, h('div', { class: 'two' }, inp('company', 'Company'), inp('domain', 'Website', 'acme.com')), h('div', { class: 'two' }, inp('contact_name', 'Contact'), inp('title', 'Title')),
     h('div', { class: 'two' }, inp('email', 'Work email'), field('Email status', (f.email_status = h('select', null, ['unknown', 'verified', 'risky', 'invalid'].map((x) => h('option', { value: x }, x)))))),
+    S.user.workspace && h('details',{class:'section'},h('summary',null,'More contact and company details'),
+      h('div',{class:'two section'},inp('phone','Phone'),inp('country','Country'),inp('industry','Industry'),inp('size','Employees'))),
     inp('linkedin', 'LinkedIn URL'),field('Signal type', f.signal_kind=selectValue(rules.signalTypes.map(k=>[k,stageName(k)]),'manual')), inp('signal', 'Buying signal (what happened, in plain words)', 'Raised a seed round last week'),
-    h('p', { class: 'muted small' }, 'Only mark an email verified if a verifier like Apollo or a manual check confirmed it. Verified emails are the only ones SignalForge will send to by default.'),
+    h('p', { class: 'muted small' }, S.user.workspace?'Only mark an address verified after you or your provider have checked it.':'Only mark an email verified if a verifier like Apollo or a manual check confirmed it. Verified emails are the only ones SignalForge will send to by default.'),
     h('button', { class: 'btn pri', onclick: (e) => run(e.target, async () => { const b = Object.fromEntries(Object.entries(f).map(([k, v]) => [k, v.value])); if(b.email && !rules.validEmail(b.email)) throw Error('Check the email address.'); const r = await api('POST', '/api/leads', b); close(); done(); return r; }, (r) => `Added. Fit score ${r.score}`) }, 'Add lead')));
 }
 
 function importDialog() {
+  if(S.user.workspace) return run(null,clayDialog);
   const ta = h('textarea', { placeholder: 'Company,Name,Email,Title,Email Status,Signal Type,Signal\nAcme,Ann Lee,ann@acme.com,CEO,verified,funding,Raised a seed round', style: 'min-height:200px;font-family:ui-monospace,monospace;font-size:12.5px' });
   const file = h('input', { type: 'file', accept: '.csv,text/csv', onchange: async (e) => { ta.value = await e.target.files[0].text(); } });
   const close = modal('Import CSV', h('div', null, h('p', { class: 'muted' }, 'Recognised columns: company, domain or website, name, title, email, email status, linkedin, country, industry, size, signal type, signal, signal url. Duplicates are merged by email, never overwritten.'),
@@ -260,6 +334,8 @@ async function leadDrawer(id, done) {
   const body = h('div'); const close = modal('Lead', body, true);
   async function render() {
     const [l,team]=await Promise.all([api('GET',`/api/leads/${id}`),api('GET','/api/team')]); const f={};
+    const tasks=S.user.workspace?(await api('GET','/api/tasks')).filter(t=>t.lead_id===l.id && !t.completed_at):[];
+    const reloadTasks=async()=>{await render(); await done();};
     const owner=selectValue([['','Unassigned'], ...team.map(u=>[u.id,u.name||u.email])],l.owner_id);
     owner.disabled=S.user.role!=='admin';
     const inp = (k, lab) => (f[k] = h('input', { value: l[k] ?? '' }), field(lab, f[k]));
@@ -274,12 +350,15 @@ async function leadDrawer(id, done) {
         !demo && !S.user.workspace && h('button', { class: 'btn sm', onclick: (e) => run(e.target, async () => { const r = await api('POST', `/api/leads/${id}/hiring`); render(); done(); return r; }, (r) => (r.openRoles ? `${r.openRoles} open roles, ${r.added} new hiring signals` : 'No public job board found for this company')) }, 'Check hiring'),
         !demo && !S.user.workspace && h('button', { class: 'btn sm', onclick: (e) => run(e.target, async () => { const r = await api('POST', `/api/leads/${id}/enrich`); render(); done(); return r; }, (r) => (r.matched ? `Found ${r.email || 'profile'} (${r.email_status})` : 'No match found')) }, 'Find email (Apollo)'),
         !demo && !S.user.workspace && h('button', { class: 'btn sm', onclick: (e) => run(e.target, async () => api('POST', `/api/leads/${id}/mx`), (r) => (r.ok ? `Domain can receive mail (${r.reason})` : `Problem: ${r.reason}`)) }, 'Check domain')),
-      h('div', { class: 'row' }, h('button', { class: 'btn pri', type: 'button', onclick: (e) => run(e.currentTarget, async () => { await dealForm({ lead: l }); close(); }) }, 'Create / hand off deal')),
+      h('div', { class: 'row' }, h('button', { class: 'btn pri', type: 'button', onclick: (e) => run(e.currentTarget, async () => { await dealForm({ lead: l }); close(); }) }, 'Create / hand off deal'),
+        S.user.workspace && taskButton({lead_id:l.id,linked_name:l.company||l.email,owner_id:l.owner_id},reloadTasks)),
+      tasks.map(t=>taskLine(t,reloadTasks,false)),
       copyPreview(l),
       h('h3', null, 'Details'),field('Lead owner',owner),
       h('div', { class: 'two' }, inp('company', 'Company'), inp('domain', 'Website')), h('div', { class: 'two' }, inp('contact_name', 'Contact'), inp('title', 'Title')),
       h('div', { class: 'two' }, inp('email', 'Email'), field('Email status', (f.email_status = h('select', null, ['unknown', 'verified', 'risky', 'invalid'].map((x) => h('option', { value: x, selected: x === l.email_status }, x)))))),
       h('div', { class: 'two' }, inp('linkedin', 'LinkedIn'), field('Stage', (f.stage = h('select', null, STAGES.map((x) => h('option', { value: x, selected: x === l.stage }, x)))))),
+      S.user.workspace && h('div',{class:'two'},inp('phone','Phone'),inp('country','Country'),inp('industry','Industry'),inp('size','Employees')),
       field('Notes', (f.notes = h('textarea', { style: 'min-height:70px', value: l.notes ?? '' }))),
       h('div', { class: 'row' }, h('button', { class: 'btn pri', onclick: (e) => run(e.target, async () => { const b = Object.fromEntries(Object.entries(f).map(([k, v]) => [k, v.value])); if(S.user.role==='admin' && String(l.owner_id??'')!==owner.value) b.owner_id=Number(owner.value)||null;
         if(b.email && !rules.validEmail(b.email)) throw Error('Check the email address.');
@@ -287,7 +366,7 @@ async function leadDrawer(id, done) {
           b.email_status='unknown'; toast('Email changed. Verify the new address before sending.');
         }
         if (b.stage === l.stage) delete b.stage; await api('PATCH', `/api/leads/${id}`, b); render(); done(); }, 'Saved') }, 'Save'),
-        h('button', { class: 'btn bad', onclick: async () => { if (confirm('Delete this lead and its history?')) { await run(null, () => api('DELETE', `/api/leads/${id}`)); close(); done(); } } }, 'Delete')),
+        h('button', { class: 'btn bad', onclick: async () => { if (confirm('Delete this lead, its linked tasks and its history?')) { await run(null, () => api('DELETE', `/api/leads/${id}`)); close(); done(); } } }, 'Delete')),
       h('h3', null, 'Buying signals'),
       l.signals.length ? l.signals.map(signalLine) : h('div', { class: 'muted' }, 'None yet. A lead with no signal scores low and cannot fill a signal-based email.'),
       h('div', { class: 'row', style: 'margin-top:8px' }, kind, h('div', { class: 'grow' }, sig), h('button', { class: 'btn', onclick: (e) => run(e.target, async () => { await api('POST', `/api/leads/${id}/signals`, { kind: kind.value, text: sig.value }); render(); done(); }, 'Signal added') }, 'Add')),
@@ -341,6 +420,7 @@ async function deals(m, qs) {
   const id = qs.get('id');
   if (id) {
     const d = await api('GET', `/api/deals/${encodeURIComponent(id)}`);
+    const tasks=S.user.workspace?(await api('GET','/api/tasks')).filter(t=>t.deal_id===d.id && !t.completed_at):[];
     const section = h('div', { class: 'crm-detail grid' });
     put(m, head(d.title, 'Deal details and handoff history', h('a', { class: 'btn', href: '#/deals' }, 'Back to deals')), section);
     put(section, h('div', { class: 'card' }, h('div', { class: 'row' }, pill(stageName(d.stage), d.stage === 'won' ? 'ok' : d.stage === 'lost' ? 'err' : ''),
@@ -348,7 +428,8 @@ async function deals(m, qs) {
     h('p', { class: 'small muted' }, [d.owner_name || 'Unassigned', money(d), dateValue(d.expected_close_date) && `Expected close ${dateValue(d.expected_close_date)}`].filter(Boolean).join(' · ')),
     h('div',{class:'row'},rules.alerts(d).map(flag)),h('h3', null, 'Next step'), h('p', null, d.next_step || 'No next step yet'),
     d.next_step_due && h('p', { class: 'small muted' }, `Due ${dateValue(d.next_step_due)}`),
-    d.can_edit !== false && h('button', { class: 'btn pri', onclick: (e) => run(e.currentTarget, () => dealForm({ deal: d })) }, 'Update deal')),
+    d.can_edit !== false && h('button', { class: 'btn pri', onclick: (e) => run(e.currentTarget, () => dealForm({ deal: d })) }, 'Update deal'),
+    S.user.workspace && h('div',{class:'section'},taskButton({deal_id:d.id,linked_name:d.title,owner_id:d.owner_id,title:d.next_step,due:d.next_step_due}),tasks.map(t=>taskLine(t,route,false)))),
     h('div', { class: 'card' }, h('h2', null, 'Handoff context'),
       d.source_lead && h('p', null, [d.source_lead.contact_name, d.source_lead.email].filter(Boolean).join(' · ')),
       d.source_signal ? signalLine(d.source_signal) : h('p', { class: 'muted' }, 'No original signal recorded.'),
@@ -427,7 +508,8 @@ async function accounts(m, qs) {
   const load = async () => {
     const current = ++request;
     try {
-      const rows = await api('GET', `/api/accounts?q=${encodeURIComponent(query.value.trim())}`);
+      const rows=S.user.workspace?(await overview()).accounts.filter(a=>includesText(query.value,a.name,a.domain)):
+        await api('GET', `/api/accounts?q=${encodeURIComponent(query.value.trim())}`);
       if (current !== request) return;
       if (!rows.length) return fill(result, h('div', { class: 'card empty' }, h('b', null, 'No accounts found'), 'Accounts appear when you add or import leads.'));
       fill(result, h('div', { class: 'card tbl' }, h('table', null,
@@ -486,7 +568,13 @@ async function queue(m) {
 async function sequences(m) {
   S.seqs = await api('GET', '/api/sequences');
   put(m, head('Sequences', 'Variables: {{first_name|there}} {{company}} {{title}} {{signal}} {{sender_name}}. A variable with no value and no fallback blocks the send.',
+    S.user.workspace && h('button',{class:'btn',onclick:promptBuilder},'Build Clay prompt'),
+    S.user.workspace && h('button',{class:'btn',onclick:()=>seqEditor({name:'Signal follow-up',steps:[
+      {day:0,channel:'email',subject:'Prospecting at {{company}}',body:'Hi {{first_name}},\n\n{{signal}}\n\nHow are you finding the right people to reach out to at {{company}}?\n\nI build workflows that check contact data before it reaches your CRM. Happy to share an example.\n\n{{sender_name}}'},
+      {day:3,channel:'email',subject:'',body:'Hi {{first_name}}, would a sample enrichment workflow for {{company}} be useful?\n\n{{sender_name}}'}
+    ]})},'Use GTM template'),
     h('button', { class: 'btn pri', onclick: () => seqEditor({ name: 'New sequence', steps: [{ day: 0, channel: 'email', subject: '', body: '' }] }) }, 'New sequence')),
+    S.user.workspace && h('p',{class:'muted'},'Save a sequence here. Open a lead and expand Review outreach for the personalized draft and copy checks. Email sending is off.'),
     S.seqs.map((s) => h('div', { class: 'card', style: 'margin-bottom:12px' }, h('div', { class: 'row' }, h('b', { class: 'grow' }, s.name), pill(`${s.steps.length} steps`), pill(`${s.active} active`, s.active ? 'ok' : ''), h('button', { class: 'btn sm', onclick: () => seqEditor(s) }, 'Edit')),
       h('div', { class: 'muted small', style: 'margin-top:6px' }, s.steps.map((x) => `Day ${x.day} ${x.channel}`).join('  ·  ')))));
 }
@@ -523,6 +611,18 @@ async function settings(m, qs) {
   put(m, head('Settings'));
 
   if (S.user.workspace) {
+    const {storage}=await overview();
+    const pct=Math.ceil(storage.used/storage.limit*100);
+    put(m,h('section',{class:'card section'},h('h2',null,'Workspace storage'),
+      h('progress',{max:storage.limit,value:storage.used,'aria-label':'Storage used'}),
+      h('p',{class:pct>=85?'notice warn':'muted small'},Math.ceil(storage.used/1000)+' KB of '+storage.limit/1000+' KB used ('+pct+'%).'),
+      admin && h('button',{class:'btn',onclick:e=>run(e.currentTarget,async()=>{
+        const records=await api('GET','/api/workspaces/export');
+        const href=URL.createObjectURL(new Blob([JSON.stringify(records,null,2)],{type:'application/json'}));
+        h('a',{href,download:'signalforge-'+rules.localDate()+'.json'}).click();
+        setTimeout(()=>URL.revokeObjectURL(href),5000);
+      })},'Export workspace JSON'),
+      admin && h('p',{class:'muted small'},'Contains team members and CRM records. Keep your download private.')));
     const old=h('input',{type:'password',autocomplete:'current-password',required:true});
     const next=h('input',{type:'password',autocomplete:'new-password',minlength:8,maxlength:256,required:true});
     const save=h('button',{type:'submit',class:'btn'},'Change password');

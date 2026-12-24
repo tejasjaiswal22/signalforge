@@ -9,6 +9,8 @@ import {cfg} from './config.js';
 const sessionLifetime = 30 * 86400000;
 const maxBytes = 1500000;
 const allowed = new Set([
+  '/api/tasks','/api/tasks/:id','/api/leads/bulk',
+  '/api/overview','/api/workspaces/export',
   '/api/leads','/api/leads/import','/api/leads/rescore','/api/leads/:id',
   '/api/leads/:id/signals','/api/leads/:id/score','/api/team','/api/accounts',
   '/api/accounts/:id','/api/deals','/api/deals/:id','/api/deals/:id/notes',
@@ -106,6 +108,10 @@ export async function handle(route,ctx) {
   if(route.pattern==='/api/status') return {mailboxes:[],providers:{},intelligence:{},next:[],sending:{autoSend:false}};
   const state=get('SELECT revision,data FROM sf_workspaces WHERE id=?',space);
   if(!state) throw fail(401,'Sign in again.');
+  if(route.pattern==='/api/workspaces/export') return {
+    format:1,exported_at:now(),members,records:JSON.parse(state.data)
+  };
+  if(route.pattern==='/api/overview') ctx.storage={used:Buffer.byteLength(state.data),limit:maxBytes};
   const write=req.method!=='GET';
   const {result,data}=await withWorkspaceData(JSON.parse(state.data),members,()=>route.handler(ctx),write);
   if(write) {

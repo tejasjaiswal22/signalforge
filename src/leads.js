@@ -4,15 +4,15 @@ import { emailKey } from './mail/util.js';
 import { fail } from './errors.js';
 
 export const STAGES = ['new', 'sequenced', 'contacted', 'replied', 'meeting', 'won', 'lost', 'unsubscribed'];
-const FREE = new Set(['gmail.com', 'yahoo.com', 'outlook.com', 'hotmail.com', 'icloud.com', 'proton.me', 'protonmail.com', 'aol.com']);
 
-import { parseCsv, mapHeaders, cleanDomain, validEmail, normStatus, firstOf, ALIASES } from '../public/rules.js';
+import { businessDomain, parseCsv, mapHeaders, cleanDomain, validEmail, normStatus, firstOf, ALIASES } from '../public/rules.js';
 export { parseCsv, mapHeaders, cleanDomain, validEmail, normStatus, firstOf, ALIASES };
 
-export function findExisting({ email, domain, contact_name, company }) {
+export function findExisting({ email, domain, contact_name, company }, index) {
   if (email) {
     const key = emailKey(email);
-    const hit = all('SELECT * FROM leads WHERE email IS NOT NULL').find((l) => emailKey(l.email) === key);
+    const hit = index ? (index.has(key) && get('SELECT * FROM leads WHERE id=?',index.get(key))) :
+      all('SELECT * FROM leads WHERE email IS NOT NULL').find(l=>emailKey(l.email)===key);
     if (hit) return hit;
   }
   if (domain && contact_name) return get('SELECT * FROM leads WHERE domain=? AND lower(contact_name)=lower(?)', domain, contact_name);
@@ -21,22 +21,31 @@ export function findExisting({ email, domain, contact_name, company }) {
   return null;
 }
 
-export function upsertLead(input, ownerId, source = 'manual', { allowCrossOwner = false } = {}) {
+export function employeeCount(value) {
+  const text=String(value||'').trim();
+  if(!/^(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(text)) return null;
+  const n=Number(text.replaceAll(',',''));
+  return n>0 && Number.isSafeInteger(n)?n:null;
+}
+
+export function upsertLead(input, ownerId, source = 'manual', { allowCrossOwner = false, index, skipMatches } = {}) {
   const email = validEmail(input.email) ? input.email.trim().toLowerCase() : null;
-  const domain = cleanDomain(input.domain) || (email && !FREE.has(email.split('@')[1]) ? email.split('@')[1] : '');
+  const domain = cleanDomain(input.domain) || businessDomain(email);
   const contact_name = (input.contact_name || [input.first_name, input.last_name].filter(Boolean).join(' ')).trim();
   const rec = {
     company: (input.company || '').trim(), domain, industry: input.industry || null, country: input.country || null,
-    size: input.size ? Number(String(input.size).replace(/[^\d]/g, '')) || null : null,
+    size: employeeCount(input.size),
     contact_name: contact_name || null, first_name: input.first_name?.trim() || firstOf(contact_name) || null,
     title: input.title?.trim() || null, email, email_status: email && input.email_status ? normStatus(input.email_status) : null,
     linkedin: input.linkedin?.trim() || null, phone: input.phone?.trim() || null, notes: input.notes?.trim() || null,
   };
   if (!rec.company && !rec.domain && !rec.email) return { error: 'needs a company, domain or email' };
-  const ex = findExisting({ email, domain, contact_name, company: rec.company });
+  const ex = findExisting({ email, domain, contact_name, company: rec.company },index);
   const t = now();
   if (ex) {
     if (!allowCrossOwner && ex.owner_id != null && ex.owner_id !== ownerId) return { error: 'Matching lead cannot be modified' };
+    if(skipMatches) return {error:'Already in CRM'};
+    if(index && !ex.email && email) index.set(emailKey(email),ex.id);
     // Fill gaps only; never overwrite what a human already set.
     const sets = []; const vals = [];
     for (const [k, v] of Object.entries(rec)) {
@@ -57,6 +66,7 @@ export function upsertLead(input, ownerId, source = 'manual', { allowCrossOwner 
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
   ownerId ?? null, rec.company, rec.domain, rec.industry, rec.size, rec.country, rec.contact_name, rec.first_name, rec.title, rec.email,
   rec.email_status || 'unknown', rec.linkedin, rec.phone, rec.notes, source, t, t);
+  if(index && email) index.set(emailKey(email),Number(r.lastInsertRowid));
   return { id: Number(r.lastInsertRowid), created: true };
 }
 
@@ -67,10 +77,15 @@ export function importCsv(text, ownerId, addSignal, options) {
   if (m.company === undefined && m.domain === undefined && m.email === undefined)
     return { created: 0, updated: 0, skipped: 0, errors: [`No recognised columns. Found: ${rows[0].join(', ')}. Need at least one of company, domain, email.`] };
   const res = { created: 0, updated: 0, skipped: 0, errors: [], ids: [] };
+  const index=new Map();
+  for(const {id,email} of all('SELECT id,email FROM leads WHERE email IS NOT NULL ORDER BY id')){
+    const key=emailKey(email);
+    if(!index.has(key)) index.set(key,id);
+  }
   rows.slice(1).forEach((r, idx) => {
     const g = (k) => (m[k] === undefined ? '' : (r[m[k]] || '').trim());
     const obj = Object.fromEntries(Object.keys(ALIASES).map((k) => [k, g(k)]));
-    const out = upsertLead(obj, ownerId, 'csv', options);
+    const out = upsertLead(obj, ownerId, 'csv', {...options,index});
     if (out.error) { res.skipped++; res.errors.push(`row ${idx + 2}: ${out.error}`); return; }
     res[out.created ? 'created' : 'updated']++; res.ids.push(out.id);
     if (obj.signal) {

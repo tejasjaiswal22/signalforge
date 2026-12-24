@@ -14,7 +14,7 @@ const current = () => scope.getStore() ?? db;
 export async function withWorkspaceData(snapshot, members, action, write) {
   const scoped = new DatabaseSync(':memory:');
   const base = ['leads','signals','sequences','settings','activity','suppressions'];
-  const crm = ['crm_accounts','crm_contacts','crm_lead_links','crm_deals','crm_deal_activity'];
+  const crm = ['crm_accounts','crm_contacts','crm_lead_links','crm_deals','crm_deal_activity','crm_tasks'];
   const restore = (table) => {
     const rows = snapshot[table];
     if (!rows?.length) return;
@@ -30,6 +30,15 @@ export async function withWorkspaceData(snapshot, members, action, write) {
     base.forEach(restore);
     // Install the lead-index triggers after restoring existing leads.
     scoped.exec(CRM_SCHEMA);
+    // Only private workspaces have this table. Old snapshots start with no tasks.
+    scoped.exec(`CREATE TABLE crm_tasks(
+      id INTEGER PRIMARY KEY,title TEXT NOT NULL,owner_id INTEGER NOT NULL REFERENCES users(id),
+      created_by INTEGER NOT NULL REFERENCES users(id),due TEXT NOT NULL,completed_at INTEGER,
+      created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,
+      lead_id INTEGER REFERENCES leads(id) ON DELETE CASCADE,
+      deal_id INTEGER REFERENCES crm_deals(id) ON DELETE CASCADE,
+      CHECK(lead_id IS NULL OR deal_id IS NULL)
+    )`);
     crm.forEach(restore);
     const result = await scope.run(scoped,action);
     const data = write ? Object.fromEntries([...base,...crm].map(name =>
