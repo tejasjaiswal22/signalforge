@@ -7,10 +7,12 @@ import { cfg } from './config.js';
 import { openDb, get, all, run, now, tx, getSetting, setSetting, DEFAULT_SETTINGS } from './db.js';
 import { hashPassword, checkPassword, sha256, token, signState, readState } from './crypto.js';
 import * as S from './service.js';
+import * as spaces from './workspaces.js';
 import * as crm from './crm.js';
 import { providers, saveMailbox } from './mail/index.js';
 import * as sequences from './sequences.js';
 import { handleMcp } from './mcp.js';
+import { signalTypes } from '../public/rules.js';
 import { STAGES, upsertLead, validEmail } from './leads.js';
 
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -19,13 +21,13 @@ const fail = (status, message) => Object.assign(new Error(message), { status });
 const sameSecret = (provided, expected) =>
   typeof provided === 'string' && typeof expected === 'string' && expected.length > 0 &&
   timingSafeEqual(Buffer.from(sha256(provided),'hex'),Buffer.from(sha256(expected),'hex'));
-const publicUser = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role });
+const publicUser = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, ...(u.space ? {workspace:true} : {}) });
 
 const routes = [];
 const on = (method, pattern, handler, opts = {}) => {
   const keys = [];
   const re = new RegExp(`^${pattern.replace(/:([a-z]+)/g, (_, k) => { keys.push(k); return '([^/]+)'; })}$`);
-  routes.push({ method, re, keys, handler, ...opts });
+  routes.push({ method, pattern, re, keys, handler, ...opts });
 };
 
 function send(res, status, data, headers = {}) {
@@ -52,6 +54,7 @@ function authenticate(req) {
   }
   const t = parseCookies(req.headers.cookie).sf_session;
   if (!t) return null;
+  if(t.startsWith('ws.')) return spaces.identify(t);
   const s = get('SELECT * FROM sessions WHERE token_hash=? AND expires_at>?', sha256(t), now());
   const u = s && get('SELECT * FROM users WHERE id=?', s.user_id);
   return u ? { user: u, via: 'cookie' } : null;
@@ -71,6 +74,17 @@ function startSession(res, userId) {
 }
 
 // ---------------- auth ----------------
+for (const [action,callback] of [['signup',spaces.signup],['login',spaces.login]]) {
+  on('POST','/api/workspaces/'+action,async ctx=>{
+    if(ctx.req.headers['x-sf']!=='1') throw fail(403,'Missing X-SF header');
+    const ip = cfg().vercel ? ctx.req.headers['x-vercel-forwarded-for'] || ctx.req.socket.remoteAddress : ctx.req.socket.remoteAddress;
+    throttle('spaces:'+ip);
+    return callback(ctx.body);
+  },{public:true});
+}
+for(const action of ['password','close']) {
+  on('POST','/api/workspaces/'+action,async()=>{throw fail(403,'Workspace account required');});
+}
 on('GET', '/healthz', async () => ({ ok: get('SELECT 1 AS ok')?.ok === 1 }), { public: true });
 on('GET', '/api/bootstrap', async () => {
   const c=cfg();
@@ -103,7 +117,8 @@ on('POST', '/api/auth/login', async (ctx) => {
 }, { public: true });
 on('POST', '/api/auth/logout', async (ctx) => {
   const t = parseCookies(ctx.req.headers.cookie).sf_session;
-  if (t) run('DELETE FROM sessions WHERE token_hash=?', sha256(t));
+  if (t?.startsWith('ws.')) spaces.logout(t);
+  else if (t) run('DELETE FROM sessions WHERE token_hash=?', sha256(t));
   return { status: 200, headers: { 'set-cookie': 'sf_session=; Path=/; Max-Age=0' }, data: { ok: true } };
 }, { public: true });
 on('GET', '/api/me', async (ctx) => { const a = authenticate(ctx.req); return { user: a ? publicUser(a.user) : null }; }, { public: true });
@@ -156,10 +171,12 @@ on('POST', '/api/leads/:id/mx', async (ctx) => {
 on('GET', '/api/discover', async (ctx) => S.discover(ctx.url.searchParams.get('source') || 'hn', ctx.url.searchParams.get('q')));
 on('POST', '/api/discover/import', async (ctx) => {
   let n = 0;
+  const routeNew = S.newLeadRouter();
   for (const it of (ctx.body.items || []).slice(0, 100)) {
     const r = upsertLead({ company: it.company, domain: it.domain }, ctx.user.id, `discover:${it.source || 'web'}`, { allowCrossOwner: ctx.user.role === 'admin' });
     if (r.error) continue;
     S.addSignal(r.id, { kind: it.kind || 'news', text: it.text || it.company, url: it.url, at: it.at });
+    if (r.created) routeNew(r.id, it.kind || 'news');
     await S.scoreLead(r.id, { useLlm: false }); n++;
   }
   return { imported: n };
@@ -173,6 +190,7 @@ on('GET', '/api/deals', async (ctx) => crm.listDeals(ctx.user));
 on('GET', '/api/deals/insights', async (ctx) => crm.dealInsights(ctx.user));
 on('GET', '/api/deals/:id', async (ctx) => crm.dealDetail(ctx.user, ctx.params.id));
 on('POST', '/api/deals', async (ctx) => ({ status: 201, data: crm.createDeal(ctx.user,ctx.body) }));
+on('POST', '/api/deals/:id/notes', async ctx => crm.addDealNote(ctx.user, ctx.params.id, ctx.body));
 on('PATCH', '/api/deals/:id', async (ctx) => crm.patchDeal(ctx.user,ctx.params.id,ctx.body));
 
 // ---------------- sequences + queue ----------------
@@ -277,6 +295,11 @@ on('PUT', '/api/settings/:key', async (ctx) => {
   const k = ctx.params.key;
   if (!(k in DEFAULT_SETTINGS)) throw fail(404, 'Unknown setting');
   const v = ctx.body;
+  if (k === 'routing') {
+    if (Array.isArray(v) || !Object.entries(v).every(([kind,id]) =>
+      signalTypes.includes(kind) && (id === null || (Number.isSafeInteger(id) && get('SELECT id FROM users WHERE id=?', id)))))
+      throw fail(400, 'Choose a supported buying signal and an existing teammate');
+  }
   if (k === 'sending') {
     if (!(v.startHour >= 0 && v.endHour <= 24 && v.startHour < v.endHour)) throw fail(400, 'Invalid sending hours');
     try { new Intl.DateTimeFormat('en-US', { timeZone: v.tz }); } catch { throw fail(400, 'Unknown time zone'); }
@@ -344,7 +367,8 @@ export async function handleRequest(req, res) {
         } else if (raw != null) body = raw;
         if (!body || typeof body !== 'object') throw fail(400, 'Body must be a JSON object or array');
       }
-      const out = await route.handler({ req, res, url, params, body, user });
+      const context = {req,res,url,params,body,user};
+      const out = user?.space ? await spaces.handle(route,context) : await route.handler(context);
       if (out?.redirect) return send(res, 302, '', { location: out.redirect });
       if (out && out.data !== undefined && out.status) return send(res, out.status, out.data, out.headers);
       return send(res, 200, out ?? { ok: true });

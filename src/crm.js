@@ -125,6 +125,17 @@ export function createDeal(u, body) {
   });
   return dealDetail(u,id);
 }
+export function addDealNote(u, id, body) {
+  const note = text(body.text, 2000, 'Note', true);
+  return tx(() => {
+    const d = mustDeal(u, id);
+    if (!canEdit(u, d)) throw fail(403, 'Only the owner or an admin can add notes');
+    const at = now();
+    change(d.id, u, 'note', note, at);
+    run('UPDATE crm_deals SET updated_at=? WHERE id=?', at, d.id);
+    return {ok:true};
+  });
+}
 export function patchDeal(u, id, body) {
   const d = mustDeal(u,id);
   if (!canEdit(u,d)) throw fail(403, 'Only the owner or an admin can edit this deal');

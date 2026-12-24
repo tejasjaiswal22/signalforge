@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
@@ -5,6 +6,37 @@ import { cfg, remoteDatabaseConfig } from './config.js';
 import { CRM_SCHEMA, CRM_BACKFILL } from './crm-schema.js';
 
 let db;
+const scope = new AsyncLocalStorage();
+const current = () => scope.getStore() ?? db;
+
+// Private CRM handlers use request-local SQLite. Only server-owned, fixed tables
+// are materialized. No user-supplied SQL, database filenames or DB images.
+export async function withWorkspaceData(snapshot, members, action, write) {
+  const scoped = new DatabaseSync(':memory:');
+  const base = ['leads','signals','sequences','settings','activity','suppressions'];
+  const crm = ['crm_accounts','crm_contacts','crm_lead_links','crm_deals','crm_deal_activity'];
+  const restore = (table) => {
+    const rows = snapshot[table];
+    if (!rows?.length) return;
+    const columns = scoped.prepare('PRAGMA table_info('+table+')').all().map(c=>c.name);
+    const stmt = scoped.prepare('INSERT INTO '+table+' ('+columns.join(',')+') VALUES ('+columns.map(()=>'?').join(',')+')');
+    for (const row of rows) stmt.run(...columns.map(k=>row[k] ?? null));
+  };
+  try {
+    scoped.exec('PRAGMA foreign_keys=ON');
+    scoped.exec(SCHEMA);
+    const insert = scoped.prepare('INSERT INTO users(id,email,name,pass_hash,role,created_at) VALUES (?,?,?,?,?,?)');
+    for(const m of members) insert.run(m.id,m.email,m.name,'',m.role,m.created_at);
+    base.forEach(restore);
+    // Install the lead-index triggers after restoring existing leads.
+    scoped.exec(CRM_SCHEMA);
+    crm.forEach(restore);
+    const result = await scope.run(scoped,action);
+    const data = write ? Object.fromEntries([...base,...crm].map(name =>
+      [name,scoped.prepare('SELECT * FROM '+name).all()])) : null;
+    return {result,data};
+  } finally { scoped.close(); }
+}
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS runtime_leases(name TEXT PRIMARY KEY,owner TEXT NOT NULL,expires_at INTEGER NOT NULL);
@@ -49,6 +81,21 @@ CREATE TABLE IF NOT EXISTS activity(
   id INTEGER PRIMARY KEY, lead_id INTEGER, user_id INTEGER, kind TEXT NOT NULL, text TEXT, at INTEGER NOT NULL);
 `;
 
+const privateSchema = `
+CREATE TABLE IF NOT EXISTS sf_workspaces (
+ id TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sf_members (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, space TEXT NOT NULL REFERENCES sf_workspaces(id) ON DELETE CASCADE,
+ email TEXT NOT NULL UNIQUE, name TEXT NOT NULL, role TEXT NOT NULL, pass_hash TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sf_by_space ON sf_members(space);
+CREATE TABLE IF NOT EXISTS sf_member_sessions (
+ key_hash TEXT PRIMARY KEY, member INTEGER NOT NULL REFERENCES sf_members(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sf_session_member ON sf_member_sessions(member);
+`;
+
 const require = createRequire(import.meta.url);
 export function openDb(file) {
   if (db) db.close();
@@ -73,6 +120,11 @@ export function openDb(file) {
       db.exec(CRM_BACKFILL);
       db.exec('INSERT INTO sf_schema_migrations(version) VALUES (1)');
     });
+    if (!db.prepare('SELECT 1 FROM sf_schema_migrations WHERE version=2').get()) tx(() => {
+      if (db.prepare('SELECT 1 FROM sf_schema_migrations WHERE version=2').get()) return;
+      db.exec(privateSchema);
+      db.exec('INSERT INTO sf_schema_migrations(version) VALUES (2)');
+    });
     return db;
   } catch (err) {
     try { db.close(); } catch {}
@@ -81,18 +133,20 @@ export function openDb(file) {
   }
 }
 
-export const get = (sql, ...p) => db.prepare(sql).get(...p);
-export const all = (sql, ...p) => db.prepare(sql).all(...p);
-export const run = (sql, ...p) => db.prepare(sql).run(...p);
+export const get = (sql, ...p) => current().prepare(sql).get(...p);
+export const all = (sql, ...p) => current().prepare(sql).all(...p);
+export const run = (sql, ...p) => current().prepare(sql).run(...p);
 export const now = () => Date.now();
 
 export function tx(fn) {
+  const db = current();
   db.exec('BEGIN IMMEDIATE');
   try { const r = fn(); db.exec('COMMIT'); return r; }
   catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
 }
 
 export const DEFAULT_SETTINGS = {
+  routing: {},
   icp: {
     keywords: ['voice ai', 'collections', 'conversational ai', 'saas'],
     titles: ['founder', 'ceo', 'cto', 'head of growth', 'vp sales', 'head of sales', 'gtm', 'revenue'],

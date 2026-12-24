@@ -6,19 +6,8 @@ import { fail } from './errors.js';
 
 const DAY = 86400000;
 const STOP_STAGES = new Set(['replied', 'meeting', 'won', 'lost', 'unsubscribed']);
-export const wordCount = (s) => String(s || '').trim().split(/\s+/).filter(Boolean).length;
-
-// {{var}} or {{var|fallback}}. Variables with no value and no fallback are reported as missing and block sending.
-export function render(tpl, ctx) {
-  const missing = new Set();
-  const text = String(tpl || '').replace(/\{\{\s*([a-z_]+)\s*(?:\|([^}]*))?\}\}/gi, (_, k, fb) => {
-    const v = ctx[k.toLowerCase()];
-    if (v != null && String(v).trim() !== '') return String(v).trim();
-    if (fb != null) return fb.trim();
-    missing.add(k); return '';
-  });
-  return { text, missing: [...missing] };
-}
+import { wordCount, render } from '../public/rules.js';
+export { wordCount, render };
 
 export function leadContext(lead, senderName) {
   const sig = get('SELECT text FROM signals WHERE lead_id=? ORDER BY detected_at DESC LIMIT 1', lead.id);

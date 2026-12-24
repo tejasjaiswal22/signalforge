@@ -6,66 +6,8 @@ import { fail } from './errors.js';
 export const STAGES = ['new', 'sequenced', 'contacted', 'replied', 'meeting', 'won', 'lost', 'unsubscribed'];
 const FREE = new Set(['gmail.com', 'yahoo.com', 'outlook.com', 'hotmail.com', 'icloud.com', 'proton.me', 'protonmail.com', 'aol.com']);
 
-// RFC 4180 CSV parser (quotes, escaped quotes, newlines inside quotes).
-export function parseCsv(text) {
-  const rows = []; let row = []; let f = ''; let inQ = false;
-  const s = String(text).replace(/^﻿/, '');
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (inQ) {
-      if (ch === '"') { if (s[i + 1] === '"') { f += '"'; i++; } else inQ = false; } else f += ch;
-    } else if (ch === '"') inQ = true;
-    else if (ch === ',') { row.push(f); f = ''; }
-    else if (ch === '\n' || ch === '\r') { if (ch === '\r' && s[i + 1] === '\n') i++; row.push(f); f = ''; if (row.some((x) => x.trim())) rows.push(row); row = []; }
-    else f += ch;
-  }
-  row.push(f); if (row.some((x) => x.trim())) rows.push(row);
-  return rows;
-}
-
-const ALIASES = {
-  company: ['company', 'company name', 'organization', 'account', 'organisation'],
-  domain: ['domain', 'website', 'url', 'company website', 'company domain'],
-  first_name: ['first name', 'first_name', 'firstname', 'first'],
-  last_name: ['last name', 'last_name', 'lastname', 'last'],
-  contact_name: ['name', 'full name', 'contact', 'contact name', 'person'],
-  title: ['title', 'job title', 'role', 'position'],
-  email: ['email', 'email address', 'work email', 'e-mail'],
-  email_status: ['email status', 'email_status', 'verification', 'email verification'],
-  linkedin: ['linkedin', 'linkedin url', 'linkedin profile', 'person linkedin url'],
-  phone: ['phone', 'mobile', 'phone number'],
-  country: ['country', 'location', 'geo'],
-  industry: ['industry', 'vertical', 'sector'],
-  size: ['size', 'employees', 'company size', 'headcount', '# employees'],
-  signal: ['signal', 'buying signal', 'trigger'],
-  signal_kind: ['signal kind', 'signal_kind', 'signal type', 'buying signal type', 'trigger type'],
-  signal_url: ['signal url', 'signal_url', 'signal link', 'source url'],
-  notes: ['notes', 'note', 'comment'],
-};
-
-export function mapHeaders(headers) {
-  const m = {};
-  headers.forEach((h, i) => {
-    const k = h.trim().toLowerCase();
-    for (const [field, names] of Object.entries(ALIASES)) if (names.includes(k) && m[field] === undefined) m[field] = i;
-  });
-  return m;
-}
-
-export const cleanDomain = (v) => {
-  const s = String(v || '').trim().toLowerCase();
-  if (!s) return '';
-  return s.replace(/^https?:\/\//, '').replace(/^www\./, '').split(/[/?#]/)[0];
-};
-export const validEmail = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(e || '').trim());
-const firstOf = (n) => String(n || '').trim().split(/\s+/)[0] || '';
-const normStatus = (s) => {
-  const v = String(s || '').trim().toLowerCase();
-  if (['verified', 'valid', 'deliverable', 'safe'].includes(v)) return 'verified';
-  if (['invalid', 'bounced', 'undeliverable'].includes(v)) return 'invalid';
-  if (['catch-all', 'catch all', 'catchall', 'risky', 'accept_all', 'accept-all'].includes(v)) return 'risky';
-  return 'unknown';
-};
+import { parseCsv, mapHeaders, cleanDomain, validEmail, normStatus, firstOf, ALIASES } from '../public/rules.js';
+export { parseCsv, mapHeaders, cleanDomain, validEmail, normStatus, firstOf, ALIASES };
 
 export function findExisting({ email, domain, contact_name, company }) {
   if (email) {
@@ -87,7 +29,7 @@ export function upsertLead(input, ownerId, source = 'manual', { allowCrossOwner 
     company: (input.company || '').trim(), domain, industry: input.industry || null, country: input.country || null,
     size: input.size ? Number(String(input.size).replace(/[^\d]/g, '')) || null : null,
     contact_name: contact_name || null, first_name: input.first_name?.trim() || firstOf(contact_name) || null,
-    title: input.title?.trim() || null, email, email_status: input.email_status ? normStatus(input.email_status) : null,
+    title: input.title?.trim() || null, email, email_status: email && input.email_status ? normStatus(input.email_status) : null,
     linkedin: input.linkedin?.trim() || null, phone: input.phone?.trim() || null, notes: input.notes?.trim() || null,
   };
   if (!rec.company && !rec.domain && !rec.email) return { error: 'needs a company, domain or email' };
@@ -99,7 +41,13 @@ export function upsertLead(input, ownerId, source = 'manual', { allowCrossOwner 
     const sets = []; const vals = [];
     for (const [k, v] of Object.entries(rec)) {
       if (v == null || v === '') continue;
-      if (k === 'email_status') { if (ex.email_status === 'unknown' || !ex.email_status) { sets.push('email_status=?'); vals.push(v); } continue; }
+      if (k === 'email_status') {
+        // A domain/name match does not verify another address on the original row.
+        if ((!ex.email || ex.email === email) && (ex.email_status === 'unknown' || !ex.email_status)) {
+          sets.push('email_status=?'); vals.push(v);
+        }
+        continue;
+      }
       if (ex[k] == null || ex[k] === '') { sets.push(`${k}=?`); vals.push(v); }
     }
     if (sets.length) run(`UPDATE leads SET ${sets.join(',')}, updated_at=? WHERE id=?`, ...vals, t, ex.id);
@@ -127,7 +75,9 @@ export function importCsv(text, ownerId, addSignal, options) {
     res[out.created ? 'created' : 'updated']++; res.ids.push(out.id);
     if (obj.signal) {
       const kind = obj.signal_kind.toLowerCase();
-      addSignal(out.id, { kind: ['hiring', 'funding', 'launch', 'news'].includes(kind) ? kind : 'manual', text: obj.signal, url: obj.signal_url || null });
+      const type = ['hiring', 'funding', 'launch', 'news'].includes(kind) ? kind : 'manual';
+      if (out.created) options?.routeNew?.(out.id, type);
+      addSignal(out.id, { kind: type, text: obj.signal, url: obj.signal_url || null });
     }
   });
   return res;

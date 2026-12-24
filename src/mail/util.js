@@ -47,9 +47,4 @@ export async function http(url, { method = 'GET', headers = {}, body, form, json
 export const addrOf = (s) => (String(s || '').match(/<([^>]+)>/)?.[1] || String(s || '')).trim().toLowerCase();
 
 // Local-part dots and +tags are ignored for gmail-style addresses when matching replies.
-export function emailKey(e) {
-  const [l, d] = String(e || '').toLowerCase().trim().split('@');
-  if (!d) return '';
-  if (d === 'gmail.com' || d === 'googlemail.com') return `${l.split('+')[0].replace(/\./g, '')}@gmail.com`;
-  return `${l.split('+')[0]}@${d}`;
-}
+export { emailKey } from '../../public/rules.js';
