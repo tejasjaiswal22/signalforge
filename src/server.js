@@ -86,13 +86,14 @@ for(const action of ['password','close']) {
   on('POST','/api/workspaces/'+action,async()=>{throw fail(403,'Workspace account required');});
 }
 on('GET', '/healthz', async () => ({ ok: get('SELECT 1 AS ok')?.ok === 1 }), { public: true });
-on('GET', '/api/bootstrap', async () => {
+function setupInfo() {
   const c=cfg();
   const needsSetup=!get('SELECT 1 x FROM users');
   if (needsSetup && c.vercel && (!c.setupToken || c.setupToken.length < 24))
     throw fail(503, 'First-time setup requires SETUP_TOKEN in Vercel Project Settings (24 characters or more).');
   return { needsSetup, setupTokenRequired: needsSetup && !!c.setupToken };
-}, { public: true });
+}
+on('GET','/api/bootstrap',setupInfo,{public:true});
 on('POST', '/api/auth/register', async (ctx) => {
   if (get('SELECT 1 x FROM users')) throw fail(403, 'Registration is closed. Ask an admin to create your account.');
   const c=cfg();
@@ -121,7 +122,16 @@ on('POST', '/api/auth/logout', async (ctx) => {
   else if (t) run('DELETE FROM sessions WHERE token_hash=?', sha256(t));
   return { status: 200, headers: { 'set-cookie': 'sf_session=; Path=/; Max-Age=0' }, data: { ok: true } };
 }, { public: true });
-on('GET', '/api/me', async (ctx) => { const a = authenticate(ctx.req); return { user: a ? publicUser(a.user) : null }; }, { public: true });
+on('GET','/api/me',async ctx=>{
+  const auth=authenticate(ctx.req);
+  const result={user:auth?publicUser(auth.user):null};
+  if(ctx.url.searchParams.get('start')!=='1') return result;
+  if(!auth) return {...result,setup:setupInfo()};
+  // Reuse the same fixed route, membership checks and read-only snapshot as
+  // /api/overview. Never select a workspace or route from a request parameter.
+  if(auth.user.space) result.overview=await spaces.handle(overviewRoute,{...ctx,user:auth.user});
+  return result;
+},{public:true});
 
 on('GET', '/api/users', async () => all('SELECT id,email,name,role,created_at FROM users ORDER BY id'), { admin: true });
 on('POST', '/api/users', async (ctx) => {
@@ -321,11 +331,12 @@ const workspaceOnly = (method,path,fn,opts) => on(method,path,ctx=>{
   if(!ctx.user.space) throw fail(403,'Private workspace required');
   return fn(ctx);
 },opts);
-workspaceOnly('GET','/api/overview',ctx=>({
+const overviewRoute={pattern:'/api/overview',handler:ctx=>({
   accounts:crm.listAccounts(ctx.user,'',true), leads:S.listLeads(ctx.user,{},true), deals:crm.listDeals(ctx.user), team:crm.listTeam(),
   stats:S.stats(ctx.user), activity:recentActivity(ctx), storage:ctx.storage,
   sequences:listSequences(), settings:settings(), tasks:crm.tasks(ctx.user)
-}));
+})};
+workspaceOnly('GET',overviewRoute.pattern,overviewRoute.handler);
 workspaceOnly('GET','/api/tasks',ctx=>crm.tasks(ctx.user));
 workspaceOnly('POST','/api/tasks',ctx=>crm.saveTask(ctx.user,null,ctx.body));
 workspaceOnly('PATCH','/api/tasks/:id',ctx=>crm.saveTask(ctx.user,ctx.params.id,ctx.body));

@@ -31,14 +31,19 @@ const svgLogo = () => { const d = document.createElement('div'); d.innerHTML = '
 let snapshot;
 const overviewPaths = new Map(['deals','activity','team','stats','settings','sequences','tasks'].map(k=>['/api/'+k,k]));
 overviewPaths.set('/api/leads?limit=1000','leads');
+function applyOverview(data) {
+  S.seqs=data.sequences;
+  S.senderName=data.settings.sender?.name;
+  taskBadge(data.tasks);
+}
 async function overview() {
   if (!snapshot || snapshot.user!==S.user || Date.now()-snapshot.at>15000) {
     const read={user:S.user,at:Date.now()};
     snapshot=read;
     read.result=request('GET','/api/overview').then(data=>{
-      if(snapshot===read){
-        S.seqs=data.sequences; S.senderName=data.settings.sender?.name;
-        if (data.tasks) taskBadge(data.tasks);
+      if(snapshot===read) {
+        read.at=Date.now();
+        applyOverview(data);
       }
       return data;
     }).catch(err=>{if(snapshot===read) snapshot=null;throw err;});
@@ -81,31 +86,34 @@ async function boot() {
   const app = $('#app');
   fill(app,h('div',{class:'login',role:'status'},h('div',{class:'brand'},h('i',null,svgLogo()),'SignalForge'),h('p',{class:'muted'},'Loading workspace…')));
   try {
-    rules = await import('./rules.js');
+    // Start network and client-side rule loading together.
+    const [module,start]=await Promise.all([import('./rules.js'),demo?null:api('GET','/api/me?start=1')]);
+    rules=module;
     if (demo && !demoApi) {
       const local = await import('./demo.js');
       const open = () => { demoApi = local.startDemo(); boot(); };
       if (!local.hasSession() && !new URLSearchParams(location.search).has('start')) return demoEntry(open);
       demoApi = local.startDemo();
     }
-    await enter(app);
+    await enter(app,start);
   } catch(e) {
     fill(app,h('div',{class:'login'},h('h1',null,'SignalForge'),h('p',{class:'notice err'},e.message),
       h('button',{class:'btn',onclick:boot},'Retry')));
   }
 }
-async function enter(app) {
-  S.user = (await api('GET','/api/me')).user;
+async function enter(app,start) {
+  S.user=(start || await api('GET','/api/me')).user;
   if (!S.user) {
-    try { await authScreen(); }
+    try { await authScreen(start?.setup); }
     catch (err) { put(app, h('div', { class: 'login' }, h('h1', null, 'SignalForge'), h('div', { class: 'notice err' }, err.message),
       h('button',{ class:'btn',onclick:boot },'Retry'))); }
     return;
   }
   if(S.user.workspace){
     S.status={mailboxes:[],providers:{},intelligence:{},next:[],sending:{autoSend:false}};
-    const {tasks}=await overview();
-    shell(); taskBadge(tasks); route();
+    if(start?.overview) snapshot={user:S.user,at:Date.now(),result:Promise.resolve(start.overview)};
+    const data=await overview();
+    shell(); applyOverview(data); route();
     return;
   }
   const [status, seqs, cfg] = await Promise.all([api('GET', '/api/status'), api('GET', '/api/sequences'), api('GET','/api/settings')]);
@@ -114,8 +122,8 @@ async function enter(app) {
   shell(); route();
 }
 
-async function authScreen() {
-  const { needsSetup,setupTokenRequired } = await api('GET', '/api/bootstrap');
+async function authScreen(setup) {
+  const { needsSetup,setupTokenRequired } = setup || await api('GET', '/api/bootstrap');
   $('#app').replaceChildren();
   const labelField = (label, input) => h('div', { class: 'f' }, h('label', { for:input.id }, label), input);
   const title = needsSetup ? 'Set up your workspace' : 'Welcome back';
@@ -210,7 +218,12 @@ function route() {
   const main = h('div');
   root.replaceChildren(main);
   if (demo) main.append(h('div',{class:'demo-flag'},pill('Demo','ok'),'Samples only · Saved in this tab · Sending disabled',h('a',{class:'crm-link',href:'/'},'Exit')));
-  (Object.hasOwn(views,k) && canView(k) ? views[k] : views.work)(main, new URLSearchParams(qs || '')).catch((e) => main.append(h('div', { class: 'notice err' }, e.message)));
+  const waiting=h('p',{class:'muted small',role:'status'},'Loading records…');
+  const timer=setTimeout(()=>{if(main.isConnected) main.append(waiting);},250);
+  (Object.hasOwn(views,k) && canView(k) ? views[k] : views.work)(main,new URLSearchParams(qs||''))
+    .catch(e=>main.append(h('div',{class:'notice err'},e.message,' ',
+      h('button',{class:'btn sm',onclick:()=>{snapshot=null;route();}},'Retry'))))
+    .finally(()=>{clearTimeout(timer);waiting.remove();});
 }
 const head = (title, sub, ...actions) => h('div', { class: 'head' }, h('div', null, h('h1', null, title), sub && h('div', { class: 'sub' }, sub)), h('div', { class: 'row' }, actions));
 
